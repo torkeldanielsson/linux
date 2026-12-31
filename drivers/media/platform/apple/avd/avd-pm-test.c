@@ -412,6 +412,7 @@ static void avd_pm_real_queue_resume_test(struct kunit *test)
 	for (i = 0; i < 3; i++) {
 		avd->frames[i].ctx = ctx;
 		avd->frames[i].seq = i + 1;
+		avd->frames[i].budget = msecs_to_jiffies(60000);
 		avd->frames[i].deadline = jiffies + msecs_to_jiffies(60000);
 		avd->frames[i].state = AVD_FRAME_RESERVED;
 	}

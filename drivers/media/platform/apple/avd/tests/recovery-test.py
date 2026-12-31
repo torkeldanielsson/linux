@@ -51,7 +51,7 @@ typedef int irqreturn_t;
 typedef unsigned int u32;
 struct avd_dev;
 struct avd_ctx { bool session_started; };
-struct avd_frame { int state,status,dep; bool scheduler_held,hw_failed,reset_due,resend; unsigned long deadline; };
+struct avd_frame { int state,status,dep; bool scheduler_held,hw_failed,reset_due,resend; unsigned long deadline,budget; };
 struct avd_variant { unsigned int quirks; };
 struct avd_backend_ops {
  void (*shutdown)(struct avd_dev *);
@@ -226,6 +226,7 @@ static void test_stop(void)
  d.frames[0].deadline=jiffies+100;
  d.frames[0].hw_failed=true;
  vp_left[0]=5;vp_left[1]=12;vp_left[2]=3;finish=BIT(1)|BIT(2);
+ for(unsigned int i=0;i<4;i++)d.frames[i].budget=2000;
  avd_reset_queue(&d,-ETIMEDOUT);
  assert(resets==1&&settle_wait==12);
  assert(d.frames[0].status&&!d.frames[1].status&&!d.frames[2].status&&d.frames[3].status);
@@ -235,6 +236,7 @@ static void test_stop(void)
  d.frames[0].state=d.frames[1].state=AVD_FRAME_SUBMITTED;
  d.frames[0].deadline=jiffies+100;d.frames[1].deadline=jiffies+2000;
  vp_left[0]=~0U;vp_left[1]=30;finish=BIT(1);
+ for(unsigned int i=0;i<4;i++)d.frames[i].budget=2000;
  avd_reset_queue(&d,-ETIMEDOUT);
  assert(resets==1&&settle_wait==100&&!d.frames[1].status);
 
@@ -243,6 +245,7 @@ static void test_stop(void)
  d.frames[0].state=d.frames[1].state=AVD_FRAME_SUBMITTED;
  d.frames[0].deadline=jiffies;d.frames[1].deadline=jiffies+2000;
  vp_left[0]=~0U;vp_left[1]=300;finish=BIT(1);
+ for(unsigned int i=0;i<4;i++)d.frames[i].budget=2000;
  avd_reset_queue(&d,-ETIMEDOUT);
  assert(resets==1&&settle_wait==300&&!d.frames[1].status);
 
@@ -250,6 +253,7 @@ static void test_stop(void)
  init();d.backend=&stop_backend;answer_from=~0U;
  d.frames[0].state=AVD_FRAME_SUBMITTED;d.frames[0].deadline=jiffies;
  vp_left[0]=~0U;
+ for(unsigned int i=0;i<4;i++)d.frames[i].budget=2000;
  avd_reset_queue(&d,-ETIMEDOUT);
  assert(resets==1&&settle_wait==100);
  puts("PASS: a reset waits for just the pictures that the decoder still has");

@@ -59,7 +59,6 @@
 #define AVD_REG_MBOX0_STATUS	0x50
 #define AVD_REG_MBOX0_SEND	0x54
 #define AVDQ_MBOX_STATUS_EMPTY	BIT(17)
-#define AVDQ_STREAM_TIMEOUT_US	(1000 * USEC_PER_MSEC)
 
 /* Descriptor word offsets (bytes), avd-fw docs/queue.md. */
 enum {
@@ -362,11 +361,39 @@ static bool avd_qfw_stop(struct avd_dev *avd, u32 *busy)
 	return true;
 }
 
+/*
+ * The decoder takes no more words while it is stuck, so the wait for space
+ * ends when a frame is overdue. The interrupt handler can't run meanwhile:
+ * read here which frames are done, or a finished one would seem overdue.
+ */
+static int avd_qfw_wait_space(struct avd_dev *avd)
+{
+	unsigned long flags;
+	unsigned int i;
+	int ret = 0;
+
+	avd_pm_irq(avd, READ_ONCE(avd->pm.irq_gen));
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	for (i = 0; i < AVD_MAX_FRAMES; i++)
+		if (avd->frames[i].state == AVD_FRAME_SUBMITTED &&
+		    time_after_eq(jiffies, avd->frames[i].deadline))
+			ret = -ETIMEDOUT;
+	/* The reset is on its way already. Firmware with a stop still takes the words. */
+	if (avd->qfw->failed && !avd->qfw->stop)
+		ret = -ECANCELED;
+	else if (ret)
+		avd->qfw->failed = true;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	if (!ret)
+		usleep_range(20, 50);
+	return ret;
+}
+
 static int avd_qfw_stream(struct avd_dev *avd, const u32 *words, u32 count)
 {
 	struct avd_qfw *q = avd->qfw;
-	unsigned long timeout = jiffies + usecs_to_jiffies(AVDQ_STREAM_TIMEOUT_US);
 	u32 done = 0;
+	int ret;
 
 	while (done < count) {
 		u32 rp = readl(q->sram + AVDQ_INFO_RP);
@@ -389,9 +416,9 @@ static int avd_qfw_stream(struct avd_dev *avd, const u32 *words, u32 count)
 			space = space > skip ? space - skip : 0;
 		}
 		if (!space) {
-			if (time_after(jiffies, timeout))
-				return -ETIMEDOUT;
-			usleep_range(20, 50);
+			ret = avd_qfw_wait_space(avd);
+			if (ret)
+				return ret;
 			continue;
 		}
 		pos = q->wp % q->ring_words;
@@ -506,9 +533,16 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 	avd_qfw_debug(avd, f, "streamed");
 	if (ret) {
 		dev_err_ratelimited(avd->dev, "queue: program stream failed: %d\n", ret);
-		/* The descriptor is already posted: only a reset releases it. */
-		avd_qfw_fail_all(avd, NULL);
+		/* The rest of its words never comes, so the decoder can't finish it. */
+		spin_lock_irqsave(&avd->queue_lock, flags);
+		avd_qfw_limit(f);
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
 	}
+	/* The descriptor is already posted: only a reset releases it. */
+	if (ret == -EIO)
+		avd_qfw_fail_all(avd, NULL);
+	else if (ret)
+		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
 	return 0;
 }
 
@@ -952,6 +986,7 @@ static void avd_qfw_kunit_stop(struct kunit *test)
 			f->state = AVD_FRAME_SUBMITTED;
 			f->tag = 0x10 * (i + 1) + i;
 			f->deadline = future;
+			f->budget = msecs_to_jiffies(5000);
 			f->reset_due = false;
 			writel(AVDQ_STATE_COMPLETE, avd_qfw_desc(q, i) + D_STATE);
 			writel(statuses[i], avd_qfw_desc(q, i) + D_STATUS);

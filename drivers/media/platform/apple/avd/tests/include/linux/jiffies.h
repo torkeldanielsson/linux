@@ -6,4 +6,7 @@
 #ifndef time_before
 #define time_before(a, b) ((long)((a) - (b)) < 0)
 #endif
+#ifndef time_after
+#define time_after(a, b) time_before(b, a)
+#endif
 #endif

@@ -1368,6 +1368,7 @@ static void avd_settle_until_idle(struct kunit *test)
 		avd->frames[i].tag = 0x10 * (i + 1) + i;
 		avd->frames[i].state = AVD_FRAME_SUBMITTED;
 		avd->frames[i].deadline = jiffies + msecs_to_jiffies(5000);
+		avd->frames[i].budget = msecs_to_jiffies(2000);
 	}
 	/* Pictures 0 and 2 aren't finished, but the decoder doesn't have them. */
 	avd_test_stop_polls = 0;

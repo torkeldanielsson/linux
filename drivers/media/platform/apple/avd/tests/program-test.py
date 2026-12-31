@@ -105,7 +105,8 @@ struct avd_variant { unsigned int quirks, revision, fifo_slots, vp_slots[4], vp_
 };
 struct avd_dev { const struct avd_variant *variant; struct avd_frame *building; bool queued;
  struct avd_qfw *qfw; void *ctrl,*mbox,*dev; u32 capabilities;
- struct avd_frame frames[16]; int queue_work, queue_lock; };
+ struct avd_frame frames[16]; int queue_work, queue_lock;
+ struct { unsigned int irq_gen; } pm; };
 struct vb2_buffer { struct { size_t length; bool dbuf_mapped; } planes[1]; dma_addr_t dma;
  unsigned int memory; };
 struct vb2_v4l2_buffer { struct vb2_buffer vb2_buf; };
@@ -175,6 +176,10 @@ static void avd_frame_complete(struct avd_dev *d,u32 tag,int status) {
  f->state=AVD_FRAME_DONE;f->status=status;completed++;
 }
 static void mod_delayed_work(void *w,void *v,int t) { (void)w;(void)v;(void)t;reset_requested++; }
+#define READ_ONCE(x) (x)
+static void (*irq_hook)(struct avd_dev *d);
+static void avd_pm_irq(struct avd_dev *d,unsigned int gen)
+{ assert(gen==d->pm.irq_gen&&!d->queue_lock);if(irq_hook)irq_hook(d); }
 '''
 
 def interchange_fixture(avd):
@@ -201,6 +206,12 @@ PRELUDE += function((ROOT / 'avd-queue-internal.h').read_text(), 'avd_slot_expir
 PRELUDE += interchange_fixture(ROOT)
 
 MAIN = r'''
+static void ring_drains(struct avd_dev *d)
+{
+ d->frames[2].state=AVD_FRAME_DONE;
+ writel(d->qfw->wp,d->qfw->sram+AVDQ_INFO_RP);
+}
+
 int main(int argc, char **argv)
 {
  struct avd_variant variant = { .revision=4, .quirks=AVD_QUIRK_LSR,
@@ -395,9 +406,21 @@ int main(int argc, char **argv)
   for(unsigned int i=0;i<3100;i++)many[i]=0x56780000U+i;
   memset(q.sram,0,0x10000);writel(0xdeadbeef,q.sram+4*3000);
   q.wp=0;writel(rp,q.sram+0x7ff8);
+  /* The wait ends when a frame is overdue, and the reset has to follow. */
+  dev.frames[2].state=AVD_FRAME_SUBMITTED;dev.frames[2].deadline=jiffies+30;
+  dev.frames[3].state=AVD_FRAME_SUBMITTED;dev.frames[3].deadline=jiffies+60;
+  unsigned long due=jiffies+30;
   assert(avd_qfw_stream(&dev,many,3100)==-ETIMEDOUT);
+  assert(jiffies==due&&q.failed&&!dev.frames[2].hw_failed&&!dev.frames[3].hw_failed);
   assert(q.wp==3000);
   assert(readl(q.sram+4*2999)==many[2999]&&readl(q.sram+4*3000)==0xdeadbeef);
+  /* A reset that is on its way ends it at once. */
+  assert(avd_qfw_stream(&dev,many,3100)==-ECANCELED&&jiffies==due);
+  /* Frames that finish meanwhile aren't overdue, and the space they free gets used. */
+  q.failed=false;irq_hook=ring_drains;
+  assert(!avd_qfw_stream(&dev,many,3100));
+  assert(q.wp==6100&&!q.failed&&dev.frames[2].state==AVD_FRAME_DONE);
+  irq_hook=NULL;dev.frames[2]=dev.frames[3]=(struct avd_frame){};
  }
  /* A sole fatal completion must keep DMA buffers owned until reset. */
  memset(q.sram,0,0x10000);jiffies=123;
@@ -1113,9 +1136,10 @@ static unsigned int reports;
 #define dev_err_ratelimited(d,fmt,...) do { (void)(d); if(!strcmp((fmt),"queue: fatal completion, reset requested\n")) { assert(reset_requested && !avd->queue_lock); reports++; } } while (0)
 '''
     code.write_text(PRELUDE + helpers + inst + h264 + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_alloc_bufs') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_drop_bank_slices') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_release_bank') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_pick_bank') + builder + wire + regs + config + report_check +
-                    function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_stream') +
-                    function(qfw, 'avd_qfw_limit') + function(qfw, 'avd_qfw_fail_all') +
-                    function(qfw, 'avd_qfw_submit') + function(qfw, 'avd_qfw_irq') + MAIN)
+                    function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_limit') + function(qfw, 'avd_qfw_fail_all') +
+                    function(qfw, 'avd_qfw_wait_space') +
+                    function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit') +
+                    function(qfw, 'avd_qfw_irq') + MAIN)
     exe = out / 'program-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra',
                     '-Werror', '-Wno-sign-compare', '-Wno-unused-function',

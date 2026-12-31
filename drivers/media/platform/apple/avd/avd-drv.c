@@ -839,7 +839,10 @@ static const struct avd_variant avd_t8142_variant = {
 	.interchange = true,
 };
 
-/* The same as T8142, but what a VP does after an error was measured only here. */
+/*
+ * The same as T8142, but what a VP does after an error and how long pictures
+ * take was measured only here.
+ */
 static const struct avd_variant avd_t6050_variant = {
 	.vp_slots = {
 		[AVD_CODEC_HEVC] = 4,
@@ -861,6 +864,7 @@ static const struct avd_variant avd_t6050_variant = {
 	.submit_queue_status_offset = 0x7c,
 	.quirks = AVD_QUIRK_HEVC_V5_HEADER | AVD_QUIRK_H264_MV_128,
 	.error_stops_vp = BIT(AVD_CODEC_HEVC) | BIT(AVD_CODEC_H264),
+	.frame_times_known = true,
 	.interchange = true,
 };
 
