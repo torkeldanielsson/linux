@@ -297,6 +297,38 @@ static void quiet_ring_deadline(void)
 	ave_sess_reap(&ave);
 	mutex_unlock(&ave.hw_lock);
 }
+
+/*
+ * Input stops while the firmware holds pictures: one Complete makes it code
+ * them. The answer is awaited under the lock, before another session can
+ * send anything, and a missing one fails the stream.
+ */
+static void starved_stream(void)
+{
+	for (unsigned int answered = 0; answered < 2; answered++) {
+		init();
+		owners();
+		ctx[0].sess->busy = 2;
+		starved = true;
+		settle_result = answered ? 0 : -ETIMEDOUT;
+		ave_poll_work(&ctx[0].poll_work.work);
+		starved = false;
+		assert(completes == 1 && settles == 1);
+		assert(ctx[0].failed == !answered && !ctx[1].failed);
+		if (answered)
+			assert(ctx[0].sess->nudged && ctx[0].poll_work.scheduled);
+		ave.fw_state = AVE_FW_BROKEN;
+		ave_poll_work(&ctx[0].poll_work.work);
+		ave_poll_work(&ctx[1].poll_work.work);
+		mutex_lock(&ave.hw_lock);
+		stop_seen = true;
+		power_seen = true;
+		ave_sess_reap(&ave);
+		mutex_unlock(&ave.hw_lock);
+		assert(!ctx[0].sess && !ctx[1].sess && !ave.failed_sessions);
+	}
+}
+
 static void busy_ring_deadline(void)
 {
 	init();
@@ -1755,6 +1787,7 @@ int main(void)
 	sleep_guarantees();
 	recovery_failures();
 	busy_ring_deadline();
+	starved_stream();
 	quiet_ring_deadline();
 	restore_data();
 #ifdef TEST_AVE_DUAL_ENGINE

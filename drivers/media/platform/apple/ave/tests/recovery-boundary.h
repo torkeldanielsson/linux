@@ -309,9 +309,10 @@ static int ave_ipc_poll_once(struct ave_dev *ave)
 	return poll_result;
 }
 
+static bool starved;
 static bool ave_sess_starved(struct ave_session *sess)
 {
-	return false;
+	return starved && sess->busy && !sess->nudged;
 }
 
 static bool ave_sess_stalled(struct ave_session *sess)

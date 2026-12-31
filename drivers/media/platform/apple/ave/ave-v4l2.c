@@ -1703,7 +1703,13 @@ static void ave_poll_work(struct work_struct *work)
 			dev_dbg(ave->dev, "no input, flushing %u held frames\n", ctx->sess->busy);
 			ctx->sess->nudged = true;
 			ctx->sess->progress = jiffies;
-			fail = ave_cmd_complete(ctx, 1) != 0;
+			/*
+			 * Wait for the answer before anything else is sent: the
+			 * firmware may never give it, and code nothing more, if
+			 * another session opens or is flushed too in between.
+			 */
+			fail = ave_cmd_complete(ctx, 1) ||
+			       ave_ipc_settle(ave, AVE_FRAME_WAIT_MS);
 		}
 		if (!fail && ave_sess_stalled(ctx->sess)) {
 			/*
