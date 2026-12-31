@@ -89,6 +89,49 @@ static inline bool avd_slot_expired(const struct avd_frame *f, unsigned long now
 		f->state == AVD_FRAME_RESERVED) && time_after_eq(now, f->deadline);
 }
 
+/* A frame that is sent now gets its time after the frames in front of it. */
+static inline unsigned long avd_slot_due(const struct avd_frame *pool,
+					 const struct avd_frame *f,
+					 unsigned long now)
+{
+	unsigned long start = now;
+	unsigned int i;
+
+	for (i = 0; i < AVD_MAX_FRAMES; i++)
+		if (pool[i].state == AVD_FRAME_SUBMITTED &&
+		    time_after(pool[i].deadline, start))
+			start = pool[i].deadline;
+	return start + f->budget;
+}
+
+/*
+ * Frames finish long before they are due, so with frames always in flight the
+ * deadlines would run away from the clock. When one finishes, start the time
+ * of the others again from now, in the same order. Never move a deadline back:
+ * a stuck frame must not wait for ever behind others that keep finishing.
+ */
+static inline void avd_slots_catch_up(struct avd_frame *pool, unsigned long now)
+{
+	unsigned long start = now;
+	unsigned int i, seen = 0;
+
+	for (;;) {
+		struct avd_frame *next = NULL;
+
+		for (i = 0; i < AVD_MAX_FRAMES; i++)
+			if (pool[i].state == AVD_FRAME_SUBMITTED && !(seen & 1U << i) &&
+			    (!next || time_before(pool[i].deadline, next->deadline)))
+				next = &pool[i];
+		if (!next)
+			return;
+		seen |= 1U << (next - pool);
+		if (time_after(next->deadline, start + next->budget))
+			next->deadline = start + next->budget;
+		if (time_after(next->deadline, start))
+			start = next->deadline;
+	}
+}
+
 /* Of two overdue frames, the one to blame: one the decoder has, then the one due first. */
 static inline bool avd_slot_blamed_before(const struct avd_frame *a,
 					  const struct avd_frame *b)

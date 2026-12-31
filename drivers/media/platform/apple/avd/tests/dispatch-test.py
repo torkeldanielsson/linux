@@ -41,6 +41,10 @@ PRELUDE = r'''
 #define VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF 1
 #define V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF 1
 #define AVD_FRAME_TIMEOUT 2000
+#define AVD_FRAME_BASE_MS 100
+#define AVD_FRAME_BYTES_PER_MS 12500
+#define min(a,b) ((a)<(b)?(a):(b))
+#define vb2_get_plane_payload(b,p) ((b)->payload)
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
@@ -206,6 +210,7 @@ struct vb2_plane { struct dma_buf *dbuf; };
 struct vb2_buffer {
  struct { void *req; } req_obj;
  bool h264_intra;
+ unsigned long payload;
  unsigned int num_planes;
  struct vb2_plane planes[VIDEO_MAX_PLANES];
 };
@@ -250,13 +255,14 @@ struct avd_ctx {
  bool draining,broken,frame_refused; unsigned int hw_errors,max_frames,vp_overlap_hold; enum avd_frame_dep next_dep;
  bool session_started; u64 session_generation;
  u64 fence_context, fence_seqno;
+ unsigned long slice_bytes;
  u32 width,height;
  struct { struct { struct { u32 width,height; } pix_mp; } fmt; } coded_fmt,decoded_fmt;
  struct avd_buf inst; u32 fifo_size;
  int ctrl_hdl;
  struct avd_ctx *queue_node;
 };
-struct avd_variant { size_t fp_size; };
+struct avd_variant { size_t fp_size; bool frame_times_known; };
 struct avd_backend_ops {
  int (*session_start)(struct avd_ctx *);
  void (*session_stop)(struct avd_ctx *);
@@ -270,7 +276,7 @@ struct avd_dev {
  struct avd_ctx *deferred_ctx, *contexts, *compat_active, *compat_ctx; struct avd_frame *building;
  unsigned int inflight; u64 frame_seq; bool compat_held,compat_pp_kicked,stopping,faulted;
  unsigned long rest_until,last_recover,storm_start; unsigned int storm_count;
- struct { const void *perf_ops; int idle_wait; } pm;
+ struct { const void *perf_ops; int idle_wait; unsigned int irq_gen; } pm;
  struct work_struct queue_work; pthread_mutex_t queue_lock,queue_mutex; struct device *dev; void *m2m_dev;
  struct { bool failed; } *qfw;
 };
@@ -283,6 +289,11 @@ static unsigned int wakes,irq_enables;
 static void avd_settle(struct avd_dev *d) { (void)d; }
 static int avd_pm_recover(struct avd_dev *d) { assert(pm_refs);assert(!d->last_recover||jiffies-d->last_recover>=20);wakes++;return wake_error; }
 static int avd_pm_park(struct avd_dev *d) { return avd_pm_recover(d); }
+static const struct avd_variant tested={.frame_times_known=true};
+/* The interrupt that waits for queue_mutex while the worker runs. */
+static void (*irq_hook)(struct avd_dev *d);
+static int avd_pm_irq(struct avd_dev *d,unsigned int gen)
+{ assert(gen==d->pm.irq_gen);if(irq_hook)irq_hook(d);return 0; }
 static void avd_pm_enable_irq(struct avd_dev *d) { (void)d;irq_enables++; }
 static u32 send_tags[128];static unsigned int send_count;
 static unsigned int capacity=1;
@@ -322,8 +333,9 @@ static void v4l2_ctrl_request_complete(void *r,void *h)
 { if (!r) return; assert(h); req_completes++; last_req=r; last_req_hdl=h; }
 static int v4l2_ctrl_request_setup(void *r,void *h) { (void)r;(void)h; return 0; }
 static unsigned int avd_max_inflight(struct avd_dev *d) { (void)d; return capacity; }
-static bool apple_backend;
+static bool apple_backend,qfw_backend=true;
 static bool avd_backend_is_apple(const struct avd_dev *d) { (void)d; return apple_backend; }
+static bool avd_backend_is_qfw(const struct avd_dev *d) { (void)d; return qfw_backend; }
 static int pm_runtime_resume_and_get(void *d) { (void)d; if(pm_error)return pm_error; pm_refs++;return 0; }
 static void pm_runtime_mark_last_busy(void *d) { (void)d; }
 static void pm_runtime_put_autosuspend(void *d) { (void)d; assert(pm_refs);pm_refs--; }
@@ -369,7 +381,6 @@ static int codec_run(struct avd_ctx *c) {
 WORKER_BOUNDARY = r'''
 #define to_delayed_work(work) (work)
 #define AVD_RETRY_DELAY 1
-#define min(a,b) ((a)<(b)?(a):(b))
 #define time_after(a,b) time_before(b,a)
 static void (*timeout_hook)(struct avd_frame *f);
 #define avd_qfw_debug(d,f,msg) do { (void)(f);if (timeout_hook) timeout_hook(f); } while (0)
@@ -391,7 +402,7 @@ static void check_held_reset(void)
  static const struct avd_backend_ops backend={.submit=transport_submit};
  static const struct avd_coded_fmt_ops ops={.run=codec_run};
  static const struct format fmt={.ops=&ops};
- struct avd_dev d={.m2m_dev=&core,.backend=&backend};
+ struct avd_dev d={.m2m_dev=&core,.backend=&backend,.variant=&tested};
  struct fake_m2m m={.out_q_ctx.q.subsystem_flags=VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF};
  struct avd_ctx c={.dev=&d,.fh.m2m_ctx=&m,.coded_fmt_desc=&fmt,.session_started=true};
  struct avd_buf programs[2]={};
@@ -449,7 +460,7 @@ static void stop_init(struct stop_fixture *t)
  static const struct format fmt={.ops=&ops};
 
  memset(t,0,sizeof(*t));
- t->d.m2m_dev=&core;t->d.backend=&backend;t->d.qfw=&t->qfw;
+ t->d.m2m_dev=&core;t->d.backend=&backend;t->d.qfw=&t->qfw;t->d.variant=&tested;
  for (unsigned int i=0;i<4;i++) {
   t->d.frames[i].idx=i;
   t->d.frames[i].prog=&t->programs[i];
@@ -661,7 +672,7 @@ static bool check_late_watchdog(void)
  /* The hung picture isn't in the first slot. */
  stop_submit(&t,1,&s[0],&p[0]);
  stop_submit(&t,0,&s[1],&p[1]);
- t.d.frames[0].deadline+=10;
+ t.d.frames[0].deadline=t.d.frames[1].deadline+10;
  jiffies=t.d.frames[0].deadline+20;
  avd_queue_worker(&t.d.queue_work);
  assert(!t.d.inflight&&!pm_refs&&t.d.storm_count==1&&t.c[0].broken);
@@ -940,6 +951,184 @@ static void check_waiting(void)
  puts("PASS: waiting pictures aren't late, resets end, and closing streams get none again");
 }
 
+/* The time to decode a picture follows its size and starts after those before it. */
+static void check_deadlines(void)
+{
+ struct stop_fixture t;
+ struct vb2_v4l2_buffer s[4]={},p[4]={};
+ unsigned long now=jiffies;
+
+ stop_init(&t);
+ s[0].vb2_buf.payload=1250000;
+ s[2].vb2_buf.payload=1UL<<30;
+ for (unsigned int n=0;n<4;n++)
+  stop_submit(&t,n&1,&s[n],&p[n]);
+ assert(t.d.frames[0].deadline==now+200);
+ assert(t.d.frames[1].deadline==now+300);
+ assert(t.d.frames[2].deadline==now+300+AVD_FRAME_TIMEOUT);
+ assert(t.d.frames[3].deadline==now+400+AVD_FRAME_TIMEOUT);
+ /* When one is done, the others' time starts from there. */
+ jiffies=now+5;
+ avd_frame_complete(&t.d,t.d.frames[0].tag,0);
+ assert(t.d.frames[1].deadline==now+105);
+ assert(t.d.frames[2].deadline==now+105+AVD_FRAME_TIMEOUT);
+ assert(t.d.frames[3].deadline==now+205+AVD_FRAME_TIMEOUT);
+ /* One that finishes early leaves the stuck one in front no more time. */
+ jiffies=now+50;
+ avd_frame_complete(&t.d,t.d.frames[3].tag,0);
+ assert(t.d.frames[1].deadline==now+105&&t.d.frames[2].deadline==now+105+AVD_FRAME_TIMEOUT);
+ jiffies=now+104;
+ avd_queue_worker(&t.d.queue_work);
+ assert(!t.d.storm_count&&t.d.inflight==3);
+ /* The first one hung: it is the only one due. */
+ jiffies=now+105;
+ avd_queue_worker(&t.d.queue_work);
+ assert(t.d.storm_count==1&&t.c[1].broken&&!t.c[0].broken&&!t.d.inflight&&!pm_refs);
+ puts("PASS: the time for a picture follows its size and the ones before it");
+}
+
+/* With pictures always in flight a hang is noticed as fast as with one. */
+static void check_steady_overlap(void)
+{
+ static struct vb2_v4l2_buffer s[1003],p[1003];
+ struct stop_fixture t;
+ struct avd_frame *f=NULL;
+ unsigned long due;
+
+ stop_init(&t);
+ memset(s,0,sizeof(s));memset(p,0,sizeof(p));
+ for (unsigned int n=0;n<3;n++)
+  stop_submit(&t,n&1,&s[n],&p[n]);
+ for (unsigned int n=0;n<1000;n++) {
+  send_count=0;
+  jiffies+=8;
+  for (unsigned int i=0;i<4;i++)
+   if (t.d.frames[i].src==&s[n]&&t.d.frames[i].state==AVD_FRAME_SUBMITTED)
+    f=&t.d.frames[i];
+  avd_frame_complete(&t.d,f->tag,0);
+  avd_queue_worker(&t.d.queue_work);
+  assert(p[n].result==VB2_BUF_STATE_DONE&&p[n].done);
+  stop_submit(&t,(n+3)&1,&s[n+3],&p[n+3]);
+  for (unsigned int i=0;i<4;i++)
+   if (t.d.frames[i].state==AVD_FRAME_SUBMITTED)
+    assert(time_after_eq(jiffies+3*AVD_FRAME_BASE_MS,t.d.frames[i].deadline));
+ }
+ assert(!t.d.storm_count&&t.d.inflight==3);
+ due=jiffies+AVD_FRAME_BASE_MS;
+ jiffies=due-1;
+ avd_queue_worker(&t.d.queue_work);
+ assert(!t.d.storm_count);
+ jiffies=due;
+ avd_queue_worker(&t.d.queue_work);
+ assert(t.d.storm_count==1&&!t.d.inflight&&!pm_refs&&!running);
+ puts("PASS: a hang is noticed as fast after ten seconds of overlapping pictures");
+}
+
+/*
+ * All slices of a picture count, however they arrive. Other transports and chips
+ * keep the full time, and a busy inbox doesn't extend the wait for it.
+ */
+static void check_budget(void)
+{
+ static const struct avd_variant untested={};
+ struct stop_fixture t;
+ struct vb2_v4l2_buffer s[5]={},p[3]={};
+ unsigned long now=jiffies;
+
+ stop_init(&t);
+ t.m[0].out_q_ctx.q.subsystem_flags=VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
+ for (unsigned int n=0;n<5;n++) {
+  s[n].vb2_buf.payload=1250000;
+  s[n].flags=n<3?V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF:0;
+  stop_submit(&t,0,&s[n],&p[n==4]);
+  avd_retire(&t.d);
+ }
+ assert(t.d.frames[0].budget==500&&t.d.frames[0].deadline==now+500);
+ assert(t.d.frames[1].budget==200&&t.d.frames[1].deadline==now+700);
+ for (unsigned int i=0;i<2;i++)
+  avd_frame_complete(&t.d,t.d.frames[i].tag,0);
+ avd_retire(&t.d);
+ assert(p[1].done&&!t.d.inflight);
+
+ for (unsigned int n=0;n<2;n++) {
+  memset(s,0,sizeof(s));memset(p,0,sizeof(p));
+  qfw_backend=n;
+  t.d.variant=n?&untested:&tested;
+  stop_submit(&t,1,&s[0],&p[2]);
+  assert(t.d.frames[0].deadline==now+AVD_FRAME_TIMEOUT);
+  complete(&t.d,&t.c[1],0);
+ }
+ t.d.variant=&tested;
+
+ memset(p,0,sizeof(p));
+ send_result=-EBUSY;
+ stop_submit(&t,1,&s[1],&p[0]);
+ for (unsigned int n=0;n<4;n++) {
+  assert(t.d.frames[0].state==AVD_FRAME_RESERVED&&!t.d.storm_count);
+  assert(t.d.frames[0].deadline==now+AVD_FRAME_TIMEOUT);
+  jiffies+=AVD_FRAME_TIMEOUT/4;
+  avd_queue_worker(&t.d.queue_work);
+ }
+ assert(t.d.storm_count==1&&!t.d.inflight&&!pm_refs&&!running);
+ send_result=0;
+ /* The slices of a picture that was refused don't count for the next one. */
+ memset(s,0,sizeof(s));memset(p,0,sizeof(p));
+ t.c[0].broken=false;t.c[0].hw_errors=0;
+ s[0].vb2_buf.payload=1250000;
+ s[0].flags=V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF;
+ stop_submit(&t,0,&s[0],&p[0]);
+ avd_retire(&t.d);
+ pm_error=-EIO;
+ stop_submit(&t,0,&s[1],&p[0]);
+ pm_error=0;
+ assert(s[1].done&&s[1].result==VB2_BUF_STATE_ERROR);
+ stop_submit(&t,0,&s[2],&p[1]);
+ for (unsigned int i=0;i<4;i++)
+  assert(t.d.frames[i].state!=AVD_FRAME_SUBMITTED||t.d.frames[i].budget==AVD_FRAME_BASE_MS);
+ complete(&t.d,&t.c[0],0);
+ assert(p[1].done&&!t.d.inflight&&!pm_refs&&!running);
+ /* Nor do those of a picture that the client gave up on. */
+ struct vb2_queue output={.type=1,.ctx=&t.c[0]};
+ t.c[0].slice_bytes=1250000;
+ (void)avd_start_streaming(&output,1);
+ assert(!t.c[0].slice_bytes);
+ puts("PASS: the time counts every slice, and no attempt to send extends the wait");
+}
+
+static void first_done(struct avd_dev *d)
+{
+ if (d->frames[0].state==AVD_FRAME_SUBMITTED)
+  avd_frame_complete(d,d->frames[0].tag,0);
+}
+
+/* A picture that is done isn't hung, even if its interrupt is late. */
+static void check_late_interrupt(void)
+{
+ struct stop_fixture t;
+ struct vb2_v4l2_buffer s[2]={},p[2]={};
+
+ stop_init(&t);
+ for (unsigned int n=0;n<2;n++)
+  stop_submit(&t,n,&s[n],&p[n]);
+ jiffies=t.d.frames[1].deadline;
+ irq_hook=first_done;
+ avd_queue_worker(&t.d.queue_work);
+ irq_hook=NULL;
+ assert(p[0].done&&p[0].result==VB2_BUF_STATE_DONE&&!t.c[0].hw_errors);
+ assert(p[1].done&&p[1].result==VB2_BUF_STATE_ERROR&&t.d.storm_count==1);
+ assert(!t.d.inflight&&!pm_refs);
+ /* With nothing else overdue there is no reset. */
+ memset(s,0,sizeof(s));memset(p,0,sizeof(p));
+ stop_submit(&t,0,&s[0],&p[0]);
+ jiffies=t.d.frames[0].deadline;
+ irq_hook=first_done;
+ avd_queue_worker(&t.d.queue_work);
+ irq_hook=NULL;
+ assert(p[0].done&&p[0].result==VB2_BUF_STATE_DONE&&t.d.storm_count==1);
+ assert(!t.d.inflight&&!pm_refs&&!running);
+ puts("PASS: a late interrupt doesn't make a finished picture look hung");
+}
+
 static int session_result;
 static int stop_session_start(struct avd_ctx *c) { (void)c;return session_result; }
 
@@ -1075,7 +1264,7 @@ static void check_dst_fence_atomic_and_races(void)
   * or the decoder stops (mode 6).
   */
  for (int mode = 1; mode <= 6; mode++) {
-  struct avd_dev d = { .dev = &dev, .m2m_dev = &core, .backend = &backend };
+  struct avd_dev d = { .dev = &dev, .m2m_dev = &core, .backend = &backend, .variant = &tested };
   struct fake_m2m m = {};
   struct avd_ctx c = { .dev = &d, .fh.m2m_ctx = &m, .coded_fmt_desc = mode < 4 ? &fmt : &hevc, .fence_context = 7 };
   struct avd_buf prog = {};
@@ -1163,7 +1352,7 @@ static void check_dst_fence_abba_threads(void)
  static const struct avd_coded_fmt_ops ops = { .run = codec_run };
  static const struct format fmt = { .ops = &ops };
  struct device dev = {};
- struct avd_dev d = { .dev = &dev, .m2m_dev = &core, .backend = &backend };
+ struct avd_dev d = { .dev = &dev, .m2m_dev = &core, .backend = &backend, .variant = &tested };
  struct avd_buf programs[2] = {};
  struct fake_m2m m[2] = {};
  struct avd_ctx c[2] = {};
@@ -1236,7 +1425,7 @@ static void check_dst_fence_abba_threads(void)
 
 int main(void) {
  static const struct avd_backend_ops backend={.submit=transport_submit};
- struct avd_dev d={.m2m_dev=&core,.backend=&backend};struct avd_buf programs[16]={};
+ struct avd_dev d={.m2m_dev=&core,.backend=&backend,.variant=&tested};struct avd_buf programs[16]={};
  static const struct avd_coded_fmt_ops ops={.run=codec_run};
  static const struct format fmt={.ops=&ops,.fourcc=V4L2_PIX_FMT_H264_SLICE};
  struct fake_m2m m[2]={};struct avd_ctx c[2]={};
@@ -1468,6 +1657,10 @@ int main(void) {
  check_resend();
  check_resend_first();
  check_waiting();
+ check_deadlines();
+ check_steady_overlap();
+ check_budget();
+ check_late_interrupt();
  check_dst_fence_atomic_and_races();
  check_dst_fence_abba_threads();
  puts("PASS: production dispatch/retire: rest/wake, final/held slices, two contexts, capacity retry, prepare/PM/abort errors, exactly-once job_finish");
@@ -1604,6 +1797,7 @@ def main():
                     function(source, 'avd_frame_signal_dst_fence') +
                     function(source, 'avd_frame_can_resend') +
                     function(source, 'avd_reset_queue') +
+                    function(source, 'avd_frame_budget') +
                     function(source, 'avd_send_frame') +
                     function(source, 'avd_frame_complete') +
                     function(source, 'avd_retire') +
@@ -1613,7 +1807,8 @@ def main():
                     function(source, 'avd_ctx_has_preparing') +
                     function(source, 'avd_queue_drain') +
                     function(source, 'avd_frame_vp_complete') + function(source, 'avd_retire_vp') +
-                    WORKER_BOUNDARY + function(source, 'avd_queue_worker') +
+                    WORKER_BOUNDARY + function(source, 'avd_overdue_frame') +
+                    function(source, 'avd_queue_worker') +
                     function((ROOT / 'avd-backend-queue.c').read_text(), 'avd_qfw_fail_all') +
                     function(source, 'avd_queue_ready') + VP_MAIN + MAIN.replace(' puts("PASS: production dispatch', ' check_vp_events();\n puts("PASS: production dispatch'))
     exe = out / 'dispatch-test'

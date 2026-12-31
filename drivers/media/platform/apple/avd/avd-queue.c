@@ -14,6 +14,9 @@
 #include "avd-queue-internal.h"
 
 #define AVD_FRAME_TIMEOUT msecs_to_jiffies(2000)
+/* The time for a picture without data, and the data rate for the rest. */
+#define AVD_FRAME_BASE_MS 100
+#define AVD_FRAME_BYTES_PER_MS 12500
 /* A stream is stopped at its first frame that fails in hardware. */
 #define AVD_CTX_MAX_HW_ERRORS 1
 /* Never reset the decoder more often than this. */
@@ -477,9 +480,24 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 		avd_pm_enable_irq(avd);
 }
 
+/*
+ * How long the decoder may take for a picture before it counts as hung. That
+ * follows the size of the coded data: 4K pictures of 60 to 70 Mbit took up to
+ * 90 ms on T6050 and get 700 to 800. A chip or transport where that wasn't
+ * measured gets the full time.
+ */
+static unsigned long avd_frame_budget(const struct avd_dev *avd, unsigned long bytes)
+{
+	unsigned long ms = AVD_FRAME_BASE_MS + bytes / AVD_FRAME_BYTES_PER_MS;
+
+	if (!avd->variant->frame_times_known || !avd_backend_is_qfw(avd))
+		return AVD_FRAME_TIMEOUT;
+	return min(msecs_to_jiffies(ms), AVD_FRAME_TIMEOUT);
+}
+
 static int avd_send_frame(struct avd_dev *avd, struct avd_frame *f)
 {
-	unsigned long flags;
+	unsigned long flags, waited, due;
 	int ret;
 
 	if (!avd_slot_submit_first(avd->frames, f) ||
@@ -500,35 +518,34 @@ static int avd_send_frame(struct avd_dev *avd, struct avd_frame *f)
 	}
 	/* Publish ownership before the doorbell; IRQs may arrive in submit(). */
 	spin_lock_irqsave(&avd->queue_lock, flags);
+	waited = f->deadline;
+	due = avd_slot_due(avd->frames, f, jiffies);
+	f->deadline = due;
 	f->state = AVD_FRAME_SUBMITTED;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	dma_wmb();
 	ret = avd->backend->submit(avd, f);
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	avd_slot_submit_result(f, ret);
+	/* Trying again doesn't extend the wait, unless the backend asked for a reset. */
+	if (f->state == AVD_FRAME_RESERVED && f->deadline == due)
+		f->deadline = waited;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	return ret;
 }
 
-static void avd_queue_worker(struct work_struct *work)
+/*
+ * The reset hits every unfinished frame, but only the one that hung the decoder caused
+ * it. That is the submitted one due first: the worker can run a while after its deadline,
+ * when frames that were stuck behind it are overdue too.
+ */
+static struct avd_frame *avd_overdue_frame(struct avd_dev *avd)
 {
-	struct avd_dev *avd = container_of(to_delayed_work(work),
-					 struct avd_dev, queue_work);
 	struct avd_frame *t = NULL;
-	struct avd_ctx *ctx;
 	unsigned long flags, now;
+	bool busy = false;
 	unsigned int i;
-	bool pending, busy = false;
-	unsigned long delay = AVD_FRAME_TIMEOUT;
 
-	mutex_lock(&avd->queue_mutex);
-	if (avd->stopping)
-		goto unlock;
-	/*
-	 * The reset hits every unfinished frame, but only the one that hung the decoder caused
-	 * it. That is the submitted one due first: this can run a while after its deadline, when
-	 * frames that were stuck behind it are overdue too.
-	 */
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	now = jiffies;
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
@@ -546,11 +563,35 @@ static void avd_queue_worker(struct work_struct *work)
 		if (avd_slot_expired(f, now) && (!t || avd_slot_blamed_before(f, t)))
 			t = f;
 	}
-	/* The one to blame always fails: every reset leaves fewer frames to send again. */
-	if (t)
-		t->hw_failed = true;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	return t;
+}
+
+static void avd_queue_worker(struct work_struct *work)
+{
+	struct avd_dev *avd = container_of(to_delayed_work(work),
+					 struct avd_dev, queue_work);
+	struct avd_frame *t;
+	struct avd_ctx *ctx;
+	unsigned long flags;
+	unsigned int i;
+	bool pending;
+	unsigned long delay = AVD_FRAME_TIMEOUT;
+
+	mutex_lock(&avd->queue_mutex);
+	if (avd->stopping)
+		goto unlock;
+	t = avd_overdue_frame(avd);
 	if (t) {
+		/* It may be done, with the interrupt still waiting for queue_mutex. */
+		avd_pm_irq(avd, READ_ONCE(avd->pm.irq_gen));
+		t = avd_overdue_frame(avd);
+	}
+	if (t) {
+		/* The one to blame always fails: every reset leaves fewer frames to send again. */
+		spin_lock_irqsave(&avd->queue_lock, flags);
+		t->hw_failed = true;
+		spin_unlock_irqrestore(&avd->queue_lock, flags);
 		dev_err(avd->dev, "frame tag %#x timed out (%p4cc, state %d, %u in flight, %s)\n",
 			t->tag, t->ctx ? &t->ctx->coded_fmt_desc->fourcc : &(u32){0},
 			t->state, avd->inflight, avd->backend->name);
@@ -615,6 +656,8 @@ void avd_frame_complete(struct avd_dev *avd, u32 tag, int status)
 
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	accepted = avd_slot_complete(f, tag, status);
+	if (accepted)
+		avd_slots_catch_up(avd->frames, jiffies);
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	if (accepted)
 		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
@@ -842,6 +885,9 @@ static void avd_queue_submit_work(struct work_struct *work)
 	if (ret)
 		goto fail;
 	ctx->next_dep = ops ? f->dep : AVD_DEP_PREV_DONE;
+	/* The program of the last slice decodes all slices of the picture. */
+	ctx->slice_bytes += vb2_get_plane_payload(&f->src->vb2_buf, 0);
+	f->budget = avd_frame_budget(avd, ctx->slice_bytes);
 	if ((ops && (f->src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF)) ||
 	    (!ops && avd->compat_held)) {
 		/*
@@ -854,6 +900,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
 		goto queue_work;
 	}
+	ctx->slice_bytes = 0;
 	v4l2_m2m_buf_copy_metadata(f->src, f->dst);
 	n_dbufs = avd_frame_collect_dst_dbufs(f, dbufs);
 	if (n_dbufs) {
@@ -933,6 +980,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 	goto unlock;
  fail:
 	ctx->frame_refused = true;
+	ctx->slice_bytes = 0;
 	/* Failed preparation still transfers its buffers before retirement. */
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	f->status = ret;
@@ -951,6 +999,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 	avd_pm_queue_changed(avd);
  fail_finish:
 	ctx->frame_refused = true;
+	ctx->slice_bytes = 0;
 	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	/* Complete the request's controls too, or its fd never signals. */
 	if (src && src->vb2_buf.req_obj.req)

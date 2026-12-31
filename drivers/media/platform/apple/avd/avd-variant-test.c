@@ -271,6 +271,10 @@ static void avd_interchange_variants(struct kunit *test)
 
 	KUNIT_EXPECT_TRUE(test, avd_t8122_variant.interchange);
 	KUNIT_EXPECT_TRUE(test, avd_t8142_variant.interchange);
+	KUNIT_EXPECT_TRUE(test, avd_t6050_variant.interchange);
+	/* T6050 names T8142 as its fallback; only T6050 was measured. */
+	KUNIT_EXPECT_TRUE(test, avd_t6050_variant.frame_times_known);
+	KUNIT_EXPECT_FALSE(test, avd_t8142_variant.frame_times_known);
 	KUNIT_EXPECT_TRUE(test, avd_t8103_variant.interchange);
 	KUNIT_EXPECT_FALSE(test, avd_t8112_variant.interchange);
 	KUNIT_EXPECT_TRUE(test, avd_t8132_variant.interchange);

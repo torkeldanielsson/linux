@@ -300,6 +300,8 @@ struct avd_variant {
 	u32 submit_queue_max_offset;
 	u32 submit_queue_status_offset;
 	unsigned int quirks;
+	/* How long pictures take was measured, so a hang can be noticed sooner. */
+	bool frame_times_known;
 	/*
 	 * The Interchange (AX12, AX03) tile and metadata sizes in fill_ix_comp()
 	 * were measured on this decoder. Other decoders do not offer the formats
@@ -438,6 +440,8 @@ struct avd_ctx {
 	bool scratch_sized;
 	enum avd_image_fmt scratch_fmt;
 	int fifo_idx;
+	/* Coded bytes in the slices so far of the picture being collected. */
+	unsigned long slice_bytes;
 	/* Pictures of this context the queue may hold at once (0 or 1: one). */
 	unsigned int max_frames;
 	/* Remaining frames to keep AVDQ_FLAG_VP_DONE armed after pipelined demand. */

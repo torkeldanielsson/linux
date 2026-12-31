@@ -63,6 +63,7 @@ struct avd_frame {
 					 * codec pack_cmd() fills the codec part */
 
 	void *codec_priv;		/* per-frame codec state, owned by the codec */
+	unsigned long budget;		/* jiffies the decoder may take for this frame */
 	unsigned long deadline;		/* jiffies, per-frame watchdog */
 	/* True while the buffers still use m2m's held-CAPTURE completion path. */
 	bool scheduler_held;

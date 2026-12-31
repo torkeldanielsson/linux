@@ -839,6 +839,31 @@ static const struct avd_variant avd_t8142_variant = {
 	.interchange = true,
 };
 
+/* The same as T8142, but how long pictures take was measured only here. */
+static const struct avd_variant avd_t6050_variant = {
+	.vp_slots = {
+		[AVD_CODEC_HEVC] = 4,
+		[AVD_CODEC_H264] = 4,
+		[AVD_CODEC_VP9] = 1,
+		[AVD_CODEC_AV1] = 3,
+	},
+	.fifo_slots = 15,
+	.configure_stream = t8122_configure_stream,
+	.capabilities = AVD_CAPABILITY_HEVC |
+			AVD_CAPABILITY_H264 |
+			AVD_CAPABILITY_VP9 |
+			AVD_CAPABILITY_AV1,
+	.fw_name = "apple/avd-fw-v5-t2.bin",
+	.revision = 4,
+	.vp_slot_offset = 0xc,
+	.submit_offset = 0x40,
+	.submit_queue_max_offset = 0x44,
+	.submit_queue_status_offset = 0x7c,
+	.quirks = AVD_QUIRK_HEVC_V5_HEADER | AVD_QUIRK_H264_MV_128,
+	.frame_times_known = true,
+	.interchange = true,
+};
+
 static const struct avd_variant avd_t8152_variant = {
 	.vp_slots = {
 		[AVD_CODEC_HEVC] = 2,
@@ -907,6 +932,10 @@ static const struct of_device_id avd_of_match[] = {
 	{
 		.compatible = "apple,t8142-avd",
 		.data = &avd_t8142_variant
+	},
+	{
+		.compatible = "apple,t6050-avd",
+		.data = &avd_t6050_variant
 	},
 	{},
 };

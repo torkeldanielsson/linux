@@ -1197,6 +1197,7 @@ static int avd_start_streaming(struct vb2_queue *q, unsigned int count)
 	ctx->hw_errors = 0;
 	ctx->broken = false;
 	ctx->frame_refused = false;
+	ctx->slice_bytes = 0;
 	/* An H.264 stream can end on a slice that left no dependency. */
 	ctx->next_dep = AVD_DEP_PREV_DONE;
 
