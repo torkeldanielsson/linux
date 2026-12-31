@@ -44,6 +44,17 @@ the Start motion lambdas at 0xff98 (full-pel search), 0xffa4 (inter mode
 decision) and 0xffa8 (intra mode decision) are 64, 256 and 64. HEVC keeps its
 timescale.
 
+HEVC reference picture set 0 of the SPS
+---------------------------------------
+
+Without B-frames, T6050 26B123 writes a short-term reference picture set in each
+HEVC slice header, except 2048 pictures after a key picture, where the 11-bit
+picture order count is back at the value it had there. That slice names set 0 of
+the SPS instead. The list is at Start +0xe0d8: a u32 count, then entries laid out
+as in the 6070 command. When it is empty nothing decodes from that picture on,
+so the driver puts the previous picture there. Where the place of the list has not
+been checked, the driver starts a new GOP after 2048 pictures instead.
+
 Lifecycle-only validation
 -------------------------
 

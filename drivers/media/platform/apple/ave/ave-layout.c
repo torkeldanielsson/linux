@@ -443,6 +443,18 @@ const struct ave_fw_layout ave_layout_t6050_26b123 = {
 	.name = "T6050 26B123",
 	.bytes = { { 0x3b40, 0x6df8 }, { 0x13ee0, 0x78b8 } },
 	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 1)
+	.start[1].hevc_rps = 0xe0d8,
+	.any_gop = true,
+};
+
+/*
+ * The T6050's 26B8125 and the M5's 26B123 builds take the same commands. What
+ * was checked on the T6050's 26B123 build only is not set here.
+ */
+const struct ave_fw_layout ave_layout_26b8125 = {
+	.name = "26B8125",
+	.bytes = { { 0x3b40, 0x6df8 }, { 0x13ee0, 0x78b8 } },
+	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 1)
 	.any_gop = true,
 };
 
@@ -897,9 +909,10 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	 * J714s and 26C5035 on J714s. 26B123 and 26B8125 also take per-frame
 	 * bit rates and forced keyframes.
 	 */
-	if (crc == AVE_FW_TEXT_CRC_T6050_26B123 ||
-	    crc == AVE_FW_TEXT_CRC_T6050_26B8125)
+	if (crc == AVE_FW_TEXT_CRC_T6050_26B123)
 		return &ave_layout_t6050_26b123;
+	if (crc == AVE_FW_TEXT_CRC_T6050_26B8125)
+		return &ave_layout_26b8125;
 	if (crc == AVE_FW_TEXT_CRC_T6050_26C5035)
 		return &ave_layout_26a428;
 	if (crc == AVE_FW_TEXT_CRC_T8132_26B123 ||
@@ -920,9 +933,9 @@ const struct ave_fw_layout *ave_layout_for_crc(u32 crc)
 	/*
 	 * The M5's macOS 27.2 build (9013.55.1) uses the 26A428 command sizes
 	 * with per-frame rate control and forced keyframes, matching the T6050
-	 * 26B123 layout.
+	 * 26B8125 layout.
 	 */
 	if (crc == AVE_FW_TEXT_CRC_T8142_26B123)
-		return &ave_layout_t6050_26b123;
+		return &ave_layout_26b8125;
 	return NULL;
 }
