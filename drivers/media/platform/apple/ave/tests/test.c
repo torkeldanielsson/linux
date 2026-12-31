@@ -72,6 +72,36 @@ static void check_idr_interval(const struct ave_fw_layout *layout, u32 codec,
 	ave_sess_free_bufs(&dev, &session);
 }
 
+/* The set that the slice after 2048 pictures names: the previous picture. */
+static void hevc_reference_set(void)
+{
+	struct ave_dev dev = { .variant = &test_variant,
+			       .layout = &ave_layout_t6050_26b123 };
+
+	for (unsigned int bframes = 0; bframes < 2; bframes++) {
+		struct ave_session session = {};
+		struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+
+		params(&session.p, AVE_CODEC_HEVC, 640, 360);
+		session.p.bframes = bframes;
+		start(&ctx);
+		assert(get_unaligned_le32(wire + 0xe0d8) == !bframes);
+		assert(get_unaligned_le32(wire + 0xe10c) == !bframes);
+		assert(get_unaligned_le32(wire + 0xe110) == 0);
+		assert(wire[0xe134] == !bframes);
+		assert(get_unaligned_le32(wire + 0xe1bc) == (bframes ? 0 : U32_MAX));
+		assert(get_unaligned_le32(wire + 0xe23c) == !bframes);
+		ave_sess_free_bufs(&dev, &session);
+	}
+	check_idr_interval(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B123),
+			   AVE_CODEC_HEVC, false, 65535, 65535);
+	/* These have the same commands, but nobody has checked the set there. */
+	check_idr_interval(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B8125),
+			   AVE_CODEC_HEVC, false, 65535, 2048);
+	check_idr_interval(ave_layout_for_crc(AVE_FW_TEXT_CRC_T8142_26B123),
+			   AVE_CODEC_HEVC, false, 65535, 2048);
+}
+
 static void t6050_avc_metadata(u32 width, u32 height, size_t luma)
 {
 	struct ave_dev dev = { .variant = &test_variant,
@@ -547,6 +577,7 @@ int main(int argc, char **argv)
 	check_idr_interval(&ave_layout_26b123, AVE_CODEC_HEVC, false, 2049, 2048);
 	check_idr_interval(&ave_layout_26a428, AVE_CODEC_HEVC, false, 65535, 2048);
 	check_idr_interval(&ave_layout_26b123, AVE_CODEC_H264, false, 65535, 65535);
+	hevc_reference_set();
 	check_idr_interval(&ave_layout_26b123, AVE_CODEC_HEVC, true, 65535, 65535);
 	check_idr_interval(&ave_layout_9003_78_0, AVE_CODEC_HEVC, false, 65535, 65535);
 	t6050_avc_metadata(1152, 640, 65536);

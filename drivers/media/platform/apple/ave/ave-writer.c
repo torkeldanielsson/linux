@@ -899,11 +899,11 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->ref_depth, p->bframes ? 3 : 1);
 	/*
 	 * At the 11-bit POC wrap, low-delay HEVC on the 26A428 layout
-	 * selects SPS reference set zero despite signalling no sets.
-	 * Start a new GOP before that slice can be emitted.
+	 * selects SPS reference set zero. Start a new GOP before that slice
+	 * can be emitted where the place of that set is not known.
 	 */
 	ave_start_put32(cmd, l->idr_interval,
-			fw->counted && hevc && !p->bframes ?
+			fw->counted && hevc && !p->bframes && !l->hevc_rps ?
 				min_t(u32, p->gop, 2048) : p->gop);
 
 	/* Picture size class, which is also the throughput mode */
@@ -1195,8 +1195,21 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put8(cmd, l->hevc_pps_deblock_present, 1);
 	ave_start_put8(cmd, l->hevc_pps_fw_header, 1);
 	ave_start_put32(cmd, l->hevc_pps_header_len, 0);
-	if (fw->kind == AVE_LAYOUT_6070)
+	if (fw->kind == AVE_LAYOUT_6070) {
 		ave_6070_hevc_rps(cmd, l, p->bframes);
+	} else if (l->hevc_rps && !p->bframes) {
+		/*
+		 * Without B-frames the firmware writes a reference picture set
+		 * in every slice header, except where the 11-bit picture order
+		 * count is back at the value of the last key picture: 2048
+		 * pictures after it, the slice names set 0 of the SPS. Give the
+		 * SPS that set, the previous picture, or nothing decodes from
+		 * there on.
+		 */
+		ave_put32(cmd, l->hevc_rps, 1);
+		ave_6070_hevc_rps_entry(cmd, l->hevc_rps + AVE_6070_HEVC_RPS_LIST_HEADER,
+					1, false);
+	}
 }
 
 int ave_build_start(struct ave_ctx *ctx, u8 *cmd, size_t len)
