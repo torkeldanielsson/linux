@@ -417,6 +417,11 @@ struct ave_fw_layout {
 	 * has been shown to encode without B-frames and at other rates too.
 	 */
 	bool any_gop;
+	/*
+	 * Throughput mode 5 for HEVC above 1280x720, and constant QP without
+	 * weighted prediction, have been measured, see ave_sess_speed().
+	 */
+	bool speed_choice;
 };
 
 extern const struct ave_fw_abi ave_abi_9003, ave_abi_6070;

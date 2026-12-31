@@ -257,6 +257,29 @@ u32 ave_coded_cap(enum ave_codec codec, u32 width, u32 height, bool ten_bit, boo
 	return max_t(u32, cap, AVE_CODED_MIN);
 }
 
+/* What prioritizing speed over quality changes; the rest of @p is filled in. */
+static void ave_sess_speed(const struct ave_fw_layout *layout, struct ave_params *p)
+{
+	/* H.264 does not get faster from any of this, on macOS either. */
+	if (p->codec != AVE_CODEC_HEVC)
+		return;
+	/*
+	 * Throughput mode 5 instead of 3, as macOS sets it. It is measured
+	 * (Main and Main 10) above 720p on the 9003 layout and on T6050, where
+	 * a picture takes a third less time. The firmware hangs in mode 5 when a
+	 * picture has a block map, and in mode 4 codes it wrong after a picture
+	 * of a session in mode 3, so intra refresh keeps to mode 3.
+	 */
+	p->speed = (!layout->counted || layout->speed_choice) && !p->intra_refresh &&
+		   p->width * p->height > 1280 * 720;
+	/*
+	 * Constant QP uses weighted prediction, for which the firmware goes over
+	 * each picture before it codes it. That saves 6 to 15 % of the bits in a
+	 * fade and 1.5 % otherwise, for a third of the time.
+	 */
+	p->one_pass = layout->speed_choice && p->rc_mode == AVE_RC_CQ;
+}
+
 static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 {
 	const struct ave_fw_layout *layout = ctx->ave->layout;
@@ -350,17 +373,8 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	p->reorder_off = !ctx->b_frames || p->intra_refresh || p->picture_qp;
 	p->refs = p->intra_only ? 1 : p->bframes ? 5 : 2;
 	p->slots = p->bframes ? 5 : 3;
-	/*
-	 * Speed over quality changes the firmware's throughput mode from 3 to
-	 * 5, as macOS does. It is measured for HEVC (Main and Main 10) above
-	 * 720p on the 9003 layout only; H.264 does not get faster from it (on
-	 * macOS either).
-	 */
 	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && ctx->prioritize_speed)
 		return -EOPNOTSUPP;
-	p->speed = ctx->prioritize_speed && p->codec == AVE_CODEC_HEVC &&
-		   !ctx->ave->layout->counted &&
-		   p->width * p->height > 1280 * 720;
 	p->gop = ctx->gop_size ?: 120;
 
 	p->bitrate = ctx->bitrate;
@@ -393,6 +407,8 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 		p->limit_bytes = (ctx->bitrate_peak ? max(ctx->bitrate_peak, ctx->bitrate) :
 				  2ULL * ctx->bitrate) / 8;
 	}
+	if (ctx->prioritize_speed)
+		ave_sess_speed(layout, p);
 	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && !p->rate_control &&
 	    p->rc_mode != AVE_RC_CQ)
 		return -EOPNOTSUPP;

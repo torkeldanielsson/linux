@@ -68,6 +68,11 @@ Two rules came out of the hardware runs. A forced skip in a key picture hangs
 the encoder. HEVC only fills in unset QPs while the adaptive QP flags in
 Start +0x3734 are zero.
 
+Start +0x3760 is the throughput mode. In HEVC only modes 1 to 3 take a map.
+Mode 5 hangs, whatever the search range. Mode 4 looks right alone, but after a
+picture of another session in mode 3 the stream no longer decodes to what the
+encoder predicted from.
+
 Start +0x3764 selects the motion search range for both codecs. Measured reach:
 
 ===== =========== ===========
@@ -84,6 +89,14 @@ With the 128x64 range, coding the 64 lines ahead of a refresh sweep intra as
 well keeps damage below from being predicted back into the clean part. Every
 clip tried from 720p to 2160p was then bit-exact again after one full sweep;
 48 lines (H.264) and 32 lines (HEVC) were not enough.
+
+Weighted prediction
+-------------------
+
+HEVC Start +0x9e39 is weighted_pred_flag of the PPS. The firmware finds the
+weights in a pass over the picture that bit 1 of Start +0x31f8 leaves out. The
+two go together: with the flag set and the pass left out, the weights are wrong
+and a picture takes about twice the bits. The stream is valid either way.
 
 QP of a picture
 ---------------

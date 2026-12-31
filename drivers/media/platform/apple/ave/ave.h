@@ -614,6 +614,7 @@ struct ave_params {
 	u32 initial_qp; /* CQ only; bit-rate modes use 26 */
 	bool picture_qp; /* CQ only: every picture brings its own QP */
 	bool speed; /* prioritize encoding speed over quality */
+	bool one_pass; /* HEVC with constant QP: no weighted prediction */
 	bool vui_color; /* emit SPS VUI signal-type and colour description */
 	u8 vui_primaries; /* ITU-T H.273 colour_primaries */
 	u8 vui_transfer; /* ITU-T H.273 transfer_characteristics */

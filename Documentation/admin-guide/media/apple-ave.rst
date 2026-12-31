@@ -152,9 +152,12 @@ Rate control
   firmware build 26B123, and it is read when streaming starts.
 - "Prioritize Speed Over Quality" is a control of this driver
   (``V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED`` in ``ave.h``), and it is off by
-  default. It is for HEVC above 1280x720 with the firmware of macOS 26. With the
-  firmware of macOS 13.5 a stream does not start while it is on. In all other
-  cases it does nothing.
+  default. It is for HEVC above 1280x720 with the firmware of macOS 26. On T6050
+  with firmware build 26B123 it is for HEVC of any size: a 1920x1080 picture takes
+  2.7 ms instead of 4.3 ms, or 5.6 ms with constant QP, for 6 to 11 % more bits
+  at the same PSNR, and up to 23 % more in a fade. With intra refresh it only
+  helps constant QP. With the firmware of macOS 13.5 a stream does not start
+  while it is on. In all other cases it does nothing.
 
 Sleep and errors
 ----------------

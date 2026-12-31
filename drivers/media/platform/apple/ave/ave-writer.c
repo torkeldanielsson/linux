@@ -805,6 +805,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	};
 	bool hevc = p->codec == AVE_CODEC_HEVC;
 	bool cq = p->rc_mode == 3;
+	/* weighted_pred_flag of the HEVC PPS, and the pass that finds the weights */
+	bool weighted = cq && hevc && !p->one_pass;
 	u32 rc_mode;
 	s32 min_qp = p->min_qp;
 	u32 max_qp = p->max_qp;
@@ -821,8 +823,16 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 				(cq ? 0x10 : 0) :
 		hevc ? depth == 8 :
 		       0);
+	/*
+	 * Bit 1 leaves out a pass over the picture that takes about 40 % of
+	 * the time. HEVC with constant QP uses weighted prediction and gets the
+	 * weights from it: without the pass they are wrong and pictures take
+	 * twice the bits, so the pass and weighted_pred_flag go together. H.264
+	 * is the same to the bit, checked where pictures bring their own QP.
+	 */
 	ave_start_put32(cmd, l->geometry_mode,
-			(hevc ? 0x40 : 0) | (cq || p->gen19 ? 0 : 2));
+			(hevc ? 0x40 : 0) |
+			(weighted || (cq && !hevc && !p->picture_qp) || p->gen19 ? 0 : 2));
 	ave_start_put32(cmd, l->geometry_depth, depth);
 	ave_start_put32(cmd, l->const_214, 0x39d);
 	ave_start_put32(cmd, l->const_218, 0x18);
@@ -1109,7 +1119,7 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->hevc_cq, cq);
 	ave_start_put32(cmd, l->hevc_cq_copy, cq);
 	ave_start_put32(cmd, l->hevc_cq_codec, cq);
-	ave_start_put32(cmd, l->hevc_cq_picture, cq ? 0x100 : 0);
+	ave_start_put32(cmd, l->hevc_cq_picture, weighted ? 0x100 : 0);
 	ave_start_put32(cmd, l->hevc_rc_270c, 2);
 	ave_start_put32(cmd, l->hevc_rc_9604, cq ? 2 : 0);
 	ave_start_put32(cmd, l->hevc_rc_9608, cq ? 0 : 0x10000);

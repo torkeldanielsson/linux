@@ -252,12 +252,13 @@ static void picture_qps(void)
 	assert(!ave_picture_qp_supported(&ave_layout_9003_78_0));
 	assert(!ave_picture_qp_supported(&ave_layout_6070_11_1));
 	for (unsigned int codec = 1; codec <= 2; codec++)
-		for (unsigned int on = 0; on < 2; on++) {
+		for (unsigned int on = 0; on < (codec == AVE_CODEC_HEVC ? 3 : 2); on++) {
 			bool hevc = codec == AVE_CODEC_HEVC;
 			struct ave_session session = {};
 			struct ave_ctx ctx = { .ave = &dev, .sess = &session };
 
 			params(&session.p, codec, 1280, 720);
+			session.p.one_pass = on == 2;
 			session.p.bframes = false;
 			session.p.reorder_off = true;
 			session.p.rc_mode = 3;
@@ -265,6 +266,11 @@ static void picture_qps(void)
 			session.p.gop = 10;
 			session.p.picture_qp = on;
 			start(&ctx);
+			assert(get_unaligned_le32(wire + 0x31f8) ==
+			       (hevc ? (on == 2 ? 0x42 : 0x40) : on ? 2 : 0));
+			/* The pass and weighted prediction only go together. */
+			if (hevc)
+				assert(wire[0x9e39] == (on != 2));
 			for (unsigned int k = 0; k < 40; k++) {
 				/* A forced key picture starts a new GOP. */
 				bool key = k < 14 ? k % 10 == 0 : k % 10 == 4;
@@ -300,6 +306,40 @@ static void picture_qps(void)
 		session.since_key = get_unaligned_le32(wire + 0x36e8);
 		assert(session.since_key == 5000 && ave_next_is_key(&session, false));
 		ave_sess_free_bufs(&dev, &session);
+	}
+}
+
+/* Which sessions speed over quality changes, and how. */
+static void speed_choice(void)
+{
+	static const struct {
+		const struct ave_fw_layout *layout;
+		u32 codec, width, height, refresh, rc_mode;
+		bool speed, one_pass;
+	} cases[] = {
+		{ &ave_layout_t6050_26b123, 2, 1920, 1080, 0, AVE_RC_VBR, true, false },
+		{ &ave_layout_t6050_26b123, 2, 1920, 1080, 0, AVE_RC_CQ, true, true },
+		{ &ave_layout_t6050_26b123, 2, 1280, 720, 0, AVE_RC_VBR, false, false },
+		{ &ave_layout_t6050_26b123, 2, 1280, 720, 0, AVE_RC_CQ, false, true },
+		/* A block map in the fast mode hangs the encoder. */
+		{ &ave_layout_t6050_26b123, 2, 1920, 1080, 30, AVE_RC_CBR, false, false },
+		{ &ave_layout_t6050_26b123, 2, 3840, 2160, 30, AVE_RC_CQ, false, true },
+		{ &ave_layout_t6050_26b123, 1, 1920, 1080, 0, AVE_RC_CQ, false, false },
+		/* The same commands, but nobody has measured these. */
+		{ &ave_layout_26b8125, 2, 1920, 1080, 0, AVE_RC_CQ, false, false },
+		{ &ave_layout_26b123, 2, 1920, 1080, 0, AVE_RC_CQ, false, false },
+		{ &ave_layout_9003_78_0, 2, 1920, 1080, 0, AVE_RC_CQ, true, false },
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct ave_params p = {
+			.codec = cases[i].codec, .width = cases[i].width,
+			.height = cases[i].height, .intra_refresh = cases[i].refresh,
+			.rc_mode = cases[i].rc_mode,
+		};
+
+		ave_sess_speed(cases[i].layout, &p);
+		assert(p.speed == cases[i].speed && p.one_pass == cases[i].one_pass);
 	}
 }
 
@@ -773,6 +813,7 @@ int main(int argc, char **argv)
 	block_maps();
 	intra_refresh_commands();
 	picture_qps();
+	speed_choice();
 	facts();
 #else
 	(void)test_regs;
