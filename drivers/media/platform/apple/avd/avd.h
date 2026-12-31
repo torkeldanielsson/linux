@@ -499,6 +499,9 @@ int avd_hevc_check_slices(const struct v4l2_ctrl_hevc_sps *sps,
 			  const struct v4l2_ctrl_hevc_slice_params *slices,
 			  u32 num_slices, const u32 *entry_points,
 			  u32 num_entry_points, u32 payload);
+void avd_hevc_keep_used_refs(struct v4l2_ctrl_hevc_decode_params *decode,
+			     struct v4l2_ctrl_hevc_slice_params *slices,
+			     u32 num_slices);
 int avd_hevc_kunit_compute_tiles(const struct v4l2_ctrl_hevc_sps *sps,
 				 const struct v4l2_ctrl_hevc_pps *pps,
 				 u32 *tile_ids, size_t n);

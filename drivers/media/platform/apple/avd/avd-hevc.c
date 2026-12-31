@@ -1709,6 +1709,69 @@ static void avd_hevc_normalize_slices(struct avd_hevc_run *run, u32 payload)
 	}
 }
 
+/*
+ * Clients pass every picture that must stay available, up to 16. The deblocking
+ * filter takes two references for the same one when their slots are eight
+ * apart, and leaves out the edge between their blocks. A picture predicts from
+ * no more than eight (H.265 7.4.7.2), so keep the ones its slices name and
+ * renumber the slices' lists. The RPS lists of the control still count from the
+ * full DPB; nothing here reads them.
+ */
+VISIBLE_IF_KUNIT void
+avd_hevc_keep_used_refs(struct v4l2_ctrl_hevc_decode_params *decode,
+			struct v4l2_ctrl_hevc_slice_params *slices, u32 num_slices)
+{
+	u32 entries = min_t(u32, decode->num_active_dpb_entries,
+			    ARRAY_SIZE(decode->dpb));
+	u8 slot[ARRAY_SIZE(decode->dpb)];
+	u32 used = 0, kept = 0, s, i;
+	bool intra = num_slices;
+
+	for (s = 0; s < num_slices; s++) {
+		const struct v4l2_ctrl_hevc_slice_params *sl = &slices[s];
+
+		if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_I)
+			continue;
+		intra = false;
+		for (i = 0; i < ARRAY_SIZE(sl->ref_idx_l0); i++) {
+			if (i <= sl->num_ref_idx_l0_active_minus1 &&
+			    sl->ref_idx_l0[i] < entries)
+				used |= BIT(sl->ref_idx_l0[i]);
+			if (sl->slice_type == V4L2_HEVC_SLICE_TYPE_B &&
+			    i <= sl->num_ref_idx_l1_active_minus1 &&
+			    sl->ref_idx_l1[i] < entries)
+				used |= BIT(sl->ref_idx_l1[i]);
+		}
+	}
+	if (!used) {
+		/* An intra picture needs none. Leave one whose references are all lost. */
+		if (intra)
+			decode->num_active_dpb_entries = 0;
+		return;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(slot); i++) {
+		slot[i] = 0xff;
+		if (used & BIT(i)) {
+			slot[i] = kept;
+			decode->dpb[kept++] = decode->dpb[i];
+		}
+	}
+	decode->num_active_dpb_entries = kept;
+
+	for (s = 0; s < num_slices; s++) {
+		struct v4l2_ctrl_hevc_slice_params *sl = &slices[s];
+
+		for (i = 0; i < ARRAY_SIZE(sl->ref_idx_l0); i++) {
+			if (sl->ref_idx_l0[i] < ARRAY_SIZE(slot))
+				sl->ref_idx_l0[i] = slot[sl->ref_idx_l0[i]];
+			if (sl->ref_idx_l1[i] < ARRAY_SIZE(slot))
+				sl->ref_idx_l1[i] = slot[sl->ref_idx_l1[i]];
+		}
+	}
+}
+EXPORT_SYMBOL_IF_KUNIT(avd_hevc_keep_used_refs);
+
 static int avd_hevc_copy_ctrls(struct avd_ctx *ctx, struct avd_hevc_run *run)
 {
 	struct avd_hevc_ctx *hevc_ctx = ctx->priv;
@@ -1794,6 +1857,9 @@ unlock:
 	v4l2_ctrl_unlock(sl);
 	if (ret)
 		return ret;
+
+	avd_hevc_keep_used_refs(&hevc_ctx->scratch.decode, hevc_ctx->scratch.sl,
+				run->num_slices);
 
 	dst_len = run->base.bufs.dst->vb2_buf.planes[0].length;
 	mv_color_len = mv_color_size(fmt_width(ctx), fmt_height(ctx));

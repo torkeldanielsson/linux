@@ -599,6 +599,74 @@ static void avd_hevc_tile_slices_test(struct kunit *test)
 			c->ret);
 }
 
+/*
+ * Only the references a picture predicts from reach the decoder, in the order
+ * the client gave them, and the slices find them at their new places.
+ */
+static void avd_hevc_used_refs_test(struct kunit *test)
+{
+	struct v4l2_ctrl_hevc_decode_params *decode;
+	struct v4l2_ctrl_hevc_slice_params *sl;
+	int i;
+
+	decode = kunit_kzalloc(test, sizeof(*decode), GFP_KERNEL);
+	sl = kunit_kcalloc(test, 3, sizeof(*sl), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, decode);
+	KUNIT_ASSERT_NOT_NULL(test, sl);
+
+	decode->num_active_dpb_entries = 15;
+	for (i = 0; i < 15; i++) {
+		decode->dpb[i].timestamp = 100 + i;
+		decode->dpb[i].pic_order_cnt_val = i;
+	}
+	decode->dpb[12].flags = V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE;
+
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_B;
+	sl[0].num_ref_idx_l0_active_minus1 = 2;
+	sl[0].ref_idx_l0[0] = 12;
+	sl[0].ref_idx_l0[1] = 3;
+	/* Lost, and one that is not in the DPB either. */
+	sl[0].ref_idx_l0[2] = 0xff;
+	/* Past the end of the list: names nothing. */
+	sl[0].ref_idx_l0[3] = 7;
+	sl[0].ref_idx_l1[0] = 14;
+	/* A P slice has no second list, an I slice none at all. */
+	sl[1].slice_type = V4L2_HEVC_SLICE_TYPE_P;
+	sl[1].ref_idx_l0[0] = 5;
+	sl[1].ref_idx_l1[0] = 6;
+	sl[2].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	sl[2].ref_idx_l0[0] = 8;
+
+	avd_hevc_keep_used_refs(decode, sl, 3);
+
+	KUNIT_ASSERT_EQ(test, decode->num_active_dpb_entries, 4);
+	KUNIT_EXPECT_EQ(test, decode->dpb[0].timestamp, 103);
+	KUNIT_EXPECT_EQ(test, decode->dpb[1].timestamp, 105);
+	KUNIT_EXPECT_EQ(test, decode->dpb[2].timestamp, 112);
+	KUNIT_EXPECT_EQ(test, decode->dpb[2].pic_order_cnt_val, 12);
+	KUNIT_EXPECT_EQ(test, decode->dpb[2].flags,
+			V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE);
+	KUNIT_EXPECT_EQ(test, decode->dpb[3].timestamp, 114);
+	KUNIT_EXPECT_EQ(test, sl[0].ref_idx_l0[0], 2);
+	KUNIT_EXPECT_EQ(test, sl[0].ref_idx_l0[1], 0);
+	KUNIT_EXPECT_EQ(test, sl[0].ref_idx_l0[2], 0xff);
+	KUNIT_EXPECT_EQ(test, sl[0].ref_idx_l0[3], 0xff);
+	KUNIT_EXPECT_EQ(test, sl[0].ref_idx_l1[0], 3);
+	KUNIT_EXPECT_EQ(test, sl[1].ref_idx_l0[0], 1);
+
+	/* Nothing to renumber when no slice names a picture of the DPB. */
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_P;
+	memset(sl[0].ref_idx_l0, 0xff, sizeof(sl[0].ref_idx_l0));
+	avd_hevc_keep_used_refs(decode, sl, 1);
+	KUNIT_EXPECT_EQ(test, decode->num_active_dpb_entries, 4);
+	KUNIT_EXPECT_EQ(test, sl[0].ref_idx_l0[0], 0xff);
+
+	/* An intra picture, such as a CRA, needs none of a full DPB. */
+	sl[0].slice_type = V4L2_HEVC_SLICE_TYPE_I;
+	avd_hevc_keep_used_refs(decode, sl, 1);
+	KUNIT_EXPECT_EQ(test, decode->num_active_dpb_entries, 0);
+}
+
 static void *avd_hevc_test_cookie(struct vb2_buffer *vb, void *buf_priv)
 {
 	return buf_priv;
@@ -828,6 +896,7 @@ static struct kunit_case avd_hevc_test_cases[] = {
 	KUNIT_CASE(avd_hevc_entry_points_sum_test),
 	KUNIT_CASE_PARAM(avd_hevc_tile_slices_test,
 			 avd_hevc_tile_slices_gen_params),
+	KUNIT_CASE(avd_hevc_used_refs_test),
 	KUNIT_CASE(avd_hevc_preamble_error_completes_request_test),
 	KUNIT_CASE(avd_hevc_dblk_inst_test),
 	{}
