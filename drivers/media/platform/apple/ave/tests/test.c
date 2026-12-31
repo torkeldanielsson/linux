@@ -86,6 +86,28 @@ static void t6050_avc_metadata(u32 width, u32 height, size_t luma)
 	ave_sess_free_bufs(&dev, &session);
 }
 
+/* The tier goes into the VPS and the SPS. */
+static void high_tier(void)
+{
+	static const struct ave_fw_layout *const layouts[] = {
+		&ave_layout_26a428, &ave_layout_26b123, &ave_layout_t6050_26b123,
+	};
+
+	for (unsigned int i = 0; i < 2 * ARRAY_SIZE(layouts); i++) {
+		struct ave_dev dev = { .variant = &test_variant,
+				       .layout = layouts[i / 2] };
+		struct ave_session session = {};
+		struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+
+		params(&session.p, AVE_CODEC_HEVC, 1920, 1080);
+		session.p.high_tier = i & 1;
+		start(&ctx);
+		assert(get_unaligned_le32(wire + 0x3a34) == 1U + (i & 1));
+		assert(get_unaligned_le32(wire + 0x6504) == 1U + (i & 1));
+		ave_sess_free_bufs(&dev, &session);
+	}
+}
+
 static void facts(void)
 {
 	struct ave_dev dev = { .variant = &test_variant,
@@ -552,6 +574,7 @@ int main(int argc, char **argv)
 	t6050_avc_metadata(1152, 640, 65536);
 	t6050_avc_metadata(1920, 1080, 131072);
 	t6050_avc_metadata(1152, 2048, 262144);
+	high_tier();
 	facts();
 #else
 	(void)test_regs;

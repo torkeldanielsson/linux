@@ -99,10 +99,17 @@ Limits
   limited too: at a width of 4096, the height is at most 2176 for HEVC and 2304
   for H.264. ``VIDIOC_S_FMT`` lowers the height of a larger picture.
 - The frame rate is between 1 and 240 frames per second.
-- Size, frame rate and bit rate together must fit H.264 level 5.2 or HEVC level
-  5.1 (Main tier). 3840x2160 fits up to 64 frames per second, and HEVC up to
-  40 Mbit/s. Above that, ``VIDIOC_STREAMON`` fails with ``EINVAL``. The level
-  controls set a minimum, and the driver raises it as needed.
+- Size, frame rate and bit rate together must fit H.264 level 5.2, or the HEVC
+  level that the firmware allows. Beyond it, ``VIDIOC_STREAMON`` fails with
+  ``EINVAL``. The level controls set a minimum, and the driver raises it as
+  needed.
+
+  - With the firmware of macOS 27, HEVC goes up to level 5.2: 3840x2160 up to
+    128 frames per second. Above 60 Mbit/s the stream becomes High tier, which
+    not every decoder takes.
+  - With older firmware, HEVC ends at level 5.1 in the Main tier: 3840x2160 up
+    to 64 frames per second, and 40 Mbit/s.
+
 - Each encoder runs two streams at a time, or one with the firmware of macOS
   13.5. One more fails with ``EBUSY``.
 - A queue has at most 16 buffers. The CAPTURE queue gets fewer for large
