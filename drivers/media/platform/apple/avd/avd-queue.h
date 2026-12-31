@@ -51,6 +51,8 @@ struct avd_frame {
 	bool hw_failed;
 	/* The backend wants a reset for this frame now, before its deadline. */
 	bool reset_due;
+	/* A reset cut this frame off and it waits to be done over. */
+	bool resend;
 
 	struct avd_ctx *ctx;
 	struct vb2_v4l2_buffer *src;	/* OUTPUT, held until retire */

@@ -38,6 +38,7 @@ static inline int avd_slot_reserve(struct avd_frame *f, struct avd_ctx *ctx,
 	f->status = 0;
 	f->hw_failed = false;
 	f->reset_due = false;
+	f->resend = false;
 	f->vp_done = false;
 	f->vp_retired = false;
 	f->skip_vp_done = false;
@@ -97,6 +98,24 @@ static inline bool avd_slot_blamed_before(const struct avd_frame *a,
 	if (a->state != b->state)
 		return a->state == AVD_FRAME_SUBMITTED;
 	return time_before(a->deadline, b->deadline);
+}
+
+/*
+ * Frames that a reset cut off go before all others, also those of other
+ * streams. Only a bad one that was in the decoder with them can then cut them
+ * off again, not one that comes later.
+ */
+static inline bool avd_slot_resend_first(const struct avd_frame *pool,
+					 const struct avd_frame *f)
+{
+	unsigned int i;
+
+	for (i = 0; i < AVD_MAX_FRAMES; i++)
+		if (pool[i].resend && !f->resend &&
+		    (pool[i].state == AVD_FRAME_RESERVED ||
+		     pool[i].state == AVD_FRAME_SUBMITTED))
+			return false;
+	return true;
 }
 
 /* Posted frames may overlap, but never pass an earlier pending frame. */

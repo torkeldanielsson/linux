@@ -19,9 +19,12 @@ PRELUDE = r'''
 #include <stddef.h>
 #define AVD_MAX_FRAMES 16
 #define AVD_FRAME_FREE 0
+#define AVD_FRAME_RESERVED 1
 #define AVD_FRAME_SUBMITTED 2
 #define AVD_FRAME_DONE 3
 #define AVD_FRAME_PREPARING 4
+#define AVD_DEP_PREV_DONE 1
+#define AVD_FRAME_TIMEOUT 2000
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
@@ -48,7 +51,7 @@ typedef int irqreturn_t;
 typedef unsigned int u32;
 struct avd_dev;
 struct avd_ctx { bool session_started; };
-struct avd_frame { int state,status; bool scheduler_held,hw_failed; unsigned long deadline; };
+struct avd_frame { int state,status,dep; bool scheduler_held,hw_failed,reset_due,resend; unsigned long deadline; };
 struct avd_variant { unsigned int quirks; };
 struct avd_backend_ops {
  void (*shutdown)(struct avd_dev *);
@@ -147,6 +150,11 @@ static void avd_pm_perf_suspend(struct avd_dev *avd) {
  if(avd->pm.dart_active) assert(!d.pm.hw_on&&!d.pm.irq_enabled);
  perf_suspends++;
 }
+'''
+
+# Which frames are sent again is up to dispatch-test.
+RESEND = r'''
+static bool avd_frame_can_resend(const struct avd_dev *avd,const struct avd_frame *f) { (void)avd;(void)f;return false; }
 '''
 
 MAIN = r'''
@@ -314,7 +322,9 @@ def main():
     code.write_text(PRELUDE + ''.join(function(pm, n) for n in [
         'avd_pm_enable_irq', 'avd_pm_disable_irq', 'avd_pm_irq', 'avd_pm_stop', 'avd_pm_park', 'avd_pm_recover',
         'avd_pm_power_on', 'avd_pm_power_off']) +
-        ''.join(function(queue, n) for n in ['avd_submitted', 'avd_busy_in_time', 'avd_settle', 'avd_reset_queue']) + MAIN)
+        RESEND + ''.join(function(queue, n) for n in ['avd_submitted', 'avd_busy_in_time', 'avd_settle',
+                                                     'avd_reset_queue']) +
+        MAIN)
     exe = out / 'recovery-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra',
                     '-Werror', '-fsanitize=address,undefined', '-g', str(code),
