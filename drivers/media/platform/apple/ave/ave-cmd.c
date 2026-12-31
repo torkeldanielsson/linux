@@ -237,6 +237,7 @@ int ave_cmd_process(struct ave_ctx *ctx, unsigned int slot,
 	sess->nudged = false;
 	sess->busy++;
 	ave_usage_frame_begin(&ave->usage);
+	sess->since_key = ave_next_is_key(sess, force_key) ? 1 : sess->since_key + 1;
 	sess->frames++;
 	/* A key picture is clean as a whole; the sweep starts over after it. */
 	if (p->intra_refresh)

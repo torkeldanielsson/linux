@@ -265,7 +265,8 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 
 /*
  * @blocks: the build's per-block map, motion search range and constrained intra
- * prediction fields have been checked, which intra refresh needs.
+ * prediction fields have been checked, which intra refresh needs, and so have
+ * its per-picture QP fields.
  */
 #define AVE_LAYOUT_26A428_FIELDS(rate_copy, hevc_low_delay, dyn_rc, blocks) \
 	.abi = &ave_abi_9003, \
@@ -378,6 +379,8 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.frame_buf = 0x58d8, \
 			.block_map_on = (blocks) ? 0x13ae : 0, \
 			.block_map = (blocks) ? 0x5890 : 0, \
+			.rc_update = (blocks) ? 0x1330 : 0, \
+			.picture_qp = (blocks) ? 0x133c : 0, \
 			.frame_size = 0x58e0, \
 		}, \
 		[1] = { \
@@ -408,6 +411,8 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.low_delay = hevc_low_delay, \
 			.block_map_on = (blocks) ? 0x1b56 : 0, \
 			.block_map = (blocks) ? 0x6038 : 0, \
+			.rc_update = (blocks) ? 0x1ad8 : 0, \
+			.picture_qp = (blocks) ? 0x1ae4 : 0, \
 		}, \
 	}, \
 	.result = { \

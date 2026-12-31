@@ -343,9 +343,11 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	 * so it runs without B-frames.
 	 */
 	p->intra_refresh = p->intra_only ? 0 : ctx->intra_refresh;
+	/* The firmware decides which pictures become B, so nobody could set a QP for them. */
+	p->picture_qp = !ctx->frame_rc && ave_picture_qp_supported(ctx->ave->layout);
 	p->bframes = !baseline && !p->intra_only && !p->intra_refresh &&
-		     ctx->b_frames;
-	p->reorder_off = !ctx->b_frames || p->intra_refresh;
+		     !p->picture_qp && ctx->b_frames;
+	p->reorder_off = !ctx->b_frames || p->intra_refresh || p->picture_qp;
 	p->refs = p->intra_only ? 1 : p->bframes ? 5 : 2;
 	p->slots = p->bframes ? 5 : 3;
 	/*
@@ -362,7 +364,14 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	p->gop = ctx->gop_size ?: 120;
 
 	p->bitrate = ctx->bitrate;
-	if (ctx->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ) {
+	if (p->picture_qp) {
+		p->rc_mode = AVE_RC_CQ;
+		p->limit_bytes = 0;
+		p->initial_qp = (p->codec == AVE_CODEC_H264 ? &ctx->h264_qps :
+							      &ctx->hevc_qps)->key;
+		p->min_qp = p->bit_depth == 10 ? -AVE_QP_BD_OFFSET_10 : 0;
+		p->max_qp = 51;
+	} else if (ctx->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ) {
 		/* One QP for every frame, no data-rate limit, as macOS sets it. */
 		p->rc_mode = AVE_RC_CQ;
 		p->limit_bytes = 0;

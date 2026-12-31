@@ -630,6 +630,21 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_BITRATE_PEAK:
 		ctx->bitrate_peak = ctrl->val;
 		break;
+	case V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE:
+		ctx->frame_rc = ctrl->val;
+		break;
+	case V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP:
+		WRITE_ONCE(ctx->h264_qps.key, ctrl->val);
+		break;
+	case V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP:
+		WRITE_ONCE(ctx->h264_qps.inter, ctrl->val);
+		break;
+	case V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP:
+		WRITE_ONCE(ctx->hevc_qps.key, ctrl->val);
+		break;
+	case V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP:
+		WRITE_ONCE(ctx->hevc_qps.inter, ctrl->val);
+		break;
 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
 		ctx->gop_size = ctrl->val;
 		break;
@@ -706,7 +721,9 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 	const struct v4l2_ctrl_ops *ops = &ave_ctrl_ops;
 	struct v4l2_ctrl *c;
 
-	v4l2_ctrl_handler_init(hdl, 21);
+	/* Without the control below the firmware always controls the rate. */
+	ctx->frame_rc = true;
+	v4l2_ctrl_handler_init(hdl, 26);
 
 	/*
 	 * A 6070 layout without rate_control runs constant quality only;
@@ -737,6 +754,22 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 	 * 0 means twice the average, as macOS sets it.
 	 */
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, 0, 200000000, 1, 0);
+	/*
+	 * With rate control off, each picture gets the I or P frame QP that was
+	 * set when its OUTPUT buffer was queued. Such sessions have no B-frames.
+	 */
+	if (ave_picture_qp_supported(ctx->ave->layout)) {
+		static const u32 qp_ids[] = {
+			V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP,
+			V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP,
+			V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP,
+			V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP,
+		};
+
+		v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 0, 1, 1, 1);
+		for (unsigned int i = 0; i < ARRAY_SIZE(qp_ids); i++)
+			v4l2_ctrl_new_std(hdl, ops, qp_ids[i], 0, 51, 1, 30);
+	}
 	/* 0 means no limit; the firmware then uses 120 frames. */
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_GOP_SIZE, 0, 65535, 1, 30);
 	/*
@@ -870,6 +903,21 @@ static int ave_queue_setup(struct vb2_queue *vq, unsigned int *nbufs, unsigned i
 	return 0;
 }
 
+/*
+ * An OUTPUT buffer with the QPs that were set when the client queued it, or
+ * prepared it, if it did that first: vb2 hands a buffer over only once, and
+ * those queued before STREAMON reach ave_buf_queue() too late for this.
+ */
+struct ave_src_buffer {
+	struct v4l2_m2m_buffer m2m;
+	struct ave_qps qps;
+};
+
+static struct ave_src_buffer *to_ave_src(struct vb2_v4l2_buffer *vbuf)
+{
+	return container_of(vbuf, struct ave_src_buffer, m2m.vb);
+}
+
 static int ave_buf_prepare(struct vb2_buffer *vb)
 {
 	struct ave_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
@@ -892,6 +940,16 @@ static int ave_buf_prepare(struct vb2_buffer *vb)
 	    !ave_mctf_input_fits(vb2_plane_size(vb, 0), vb->planes[0].data_offset,
 				 ave_mctf_input_bytes(f)))
 		return -EINVAL;
+	/* MCTF queues have these operations too, but plain buffers. */
+	if (!ctx->mctf && V4L2_TYPE_IS_OUTPUT(vb->type)) {
+		const struct ave_qps *qps =
+			ctx->dst_fmt.pixelformat == V4L2_PIX_FMT_HEVC ?
+			&ctx->hevc_qps : &ctx->h264_qps;
+		struct ave_src_buffer *src = to_ave_src(to_vb2_v4l2_buffer(vb));
+
+		src->qps.key = READ_ONCE(qps->key);
+		src->qps.inter = READ_ONCE(qps->inter);
+	}
 	return 0;
 }
 
@@ -1406,7 +1464,7 @@ static int ave_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *d
 	src->type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
 	src->io_modes = VB2_MMAP | VB2_DMABUF;
 	src->drv_priv = ctx;
-	src->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
+	src->buf_struct_size = sizeof(struct ave_src_buffer);
 	src->ops = &ave_qops;
 	src->mem_ops = &ave_vb2_memops;
 	src->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
@@ -1548,6 +1606,7 @@ static int ave_encode_one(struct ave_ctx *ctx)
 	last = src == ctx->drain_src;
 	src->sequence = ctx->src_sequence++;
 	ave_perf_frame(ctx, 1);
+	sess->qps = to_ave_src(src)->qps;
 
 	ret = ave_sess_input(ctx, slot, src, &input_y, &input_uv);
 	if (!ret)

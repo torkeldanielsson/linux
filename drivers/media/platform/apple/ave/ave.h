@@ -612,6 +612,7 @@ struct ave_params {
 	u32 coded_cap;
 	u32 bit_depth; /* zero also means the existing 8-bit API */
 	u32 initial_qp; /* CQ only; bit-rate modes use 26 */
+	bool picture_qp; /* CQ only: every picture brings its own QP */
 	bool speed; /* prioritize encoding speed over quality */
 	bool vui_color; /* emit SPS VUI signal-type and colour description */
 	u8 vui_primaries; /* ITU-T H.273 colour_primaries */
@@ -619,6 +620,11 @@ struct ave_params {
 	u8 vui_matrix; /* ITU-T H.273 matrix_coeffs */
 	u8 vui_full_range; /* video_full_range_flag (0 limited, 1 full) */
 	bool gen19; /* device_type >= 29 (M6 / T8152) */
+};
+
+/* The QP a picture gets as a key picture and otherwise. */
+struct ave_qps {
+	u32 key, inter;
 };
 
 struct ave_slot {
@@ -720,6 +726,8 @@ struct ave_session {
 	unsigned int busy;
 	u32 frames; /* Process commands sent */
 	u32 refresh_pos; /* pictures into the current intra refresh sweep */
+	u32 since_key; /* pictures sent since the last key picture, it included */
+	struct ave_qps qps; /* of the picture being sent, with picture_qp */
 	u32 client;
 	u64 token; /* command order token, per session */
 	unsigned int index; /* in ave_dev.sessions[] */
@@ -769,6 +777,9 @@ struct ave_ctx {
 	u32 hevc_level;
 	u32 hevc_min_qp;
 	u32 hevc_max_qp;
+	bool frame_rc; /* off: the client sets the QP of every picture */
+	struct ave_qps h264_qps;
+	struct ave_qps hevc_qps;
 	bool force_key_frame;
 	bool prioritize_speed;
 
@@ -916,6 +927,8 @@ size_t ave_block_map_size(const struct ave_params *p);
 void ave_block_map_fill(const struct ave_params *p, __le32 *map, u32 first, u32 end);
 void ave_refresh_rows(const struct ave_params *p, u32 pos, u32 *first, u32 *end);
 bool ave_intra_refresh_supported(const struct ave_fw_layout *fw);
+bool ave_picture_qp_supported(const struct ave_fw_layout *fw);
+bool ave_next_is_key(const struct ave_session *sess, bool force_key);
 int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 		      unsigned int slot, dma_addr_t input, u32 bitrate,
 		      bool force_key, bool last);

@@ -135,6 +135,14 @@ Rate control
   fails with ``EOPNOTSUPP``.
 - ``V4L2_CID_MPEG_VIDEO_B_FRAMES`` is 3 or 0. H.264 Baseline and H.264 with a
   GOP size of 1 have no B-frames.
+- With ``V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE`` set to 0, the client controls the
+  rate: it sets the QP of the next picture in
+  ``V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP`` or
+  ``V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP`` before it queues the picture (or
+  prepares it with ``VIDIOC_PREPARE_BUF``), and that of a key picture in the
+  ``I_FRAME_QP`` controls. The bit rate, its mode and the
+  QP limits then do nothing, and there are no B-frames. The control is there on
+  T6050 with firmware build 26B123, and it is read when streaming starts.
 - ``V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD`` codes one part of every picture
   without reference to others, from the top of the picture to the bottom, and
   sets how many pictures that takes. A decoder that lost a picture is right

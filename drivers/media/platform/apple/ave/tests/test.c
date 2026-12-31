@@ -239,6 +239,70 @@ static void intra_refresh_commands(void)
 		}
 }
 
+static void picture_qps(void)
+{
+	struct ave_dev dev = { .variant = &test_variant,
+			       .layout = &ave_layout_t6050_26b123 };
+
+	assert(ave_picture_qp_supported(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B123)));
+	assert(!ave_picture_qp_supported(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B8125)));
+	assert(!ave_picture_qp_supported(ave_layout_for_crc(AVE_FW_TEXT_CRC_T8142_26B123)));
+	assert(!ave_picture_qp_supported(&ave_layout_26a428));
+	assert(!ave_picture_qp_supported(&ave_layout_26b123));
+	assert(!ave_picture_qp_supported(&ave_layout_9003_78_0));
+	assert(!ave_picture_qp_supported(&ave_layout_6070_11_1));
+	for (unsigned int codec = 1; codec <= 2; codec++)
+		for (unsigned int on = 0; on < 2; on++) {
+			bool hevc = codec == AVE_CODEC_HEVC;
+			struct ave_session session = {};
+			struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+
+			params(&session.p, codec, 1280, 720);
+			session.p.bframes = false;
+			session.p.reorder_off = true;
+			session.p.rc_mode = 3;
+			session.p.limit_bytes = 0;
+			session.p.gop = 10;
+			session.p.picture_qp = on;
+			start(&ctx);
+			for (unsigned int k = 0; k < 40; k++) {
+				/* A forced key picture starts a new GOP. */
+				bool key = k < 14 ? k % 10 == 0 : k % 10 == 4;
+
+				session.slot[k % session.p.slots].busy = false;
+				session.qps.key = k;
+				session.qps.inter = 51 - k;
+				frame(&ctx, k % session.p.slots, k == 14);
+				assert(get_unaligned_le32(wire + (hevc ? 0x1ad8 : 0x1330)) ==
+				       (on ? 2 : 0));
+				assert(get_unaligned_le32(wire + (hevc ? 0x1ae4 : 0x133c)) ==
+				       (on ? (key ? k : 51 - k) : 0));
+			}
+			ave_sess_free_bufs(&dev, &session);
+		}
+	/*
+	 * The driver and the firmware both count the GOP to know the next key
+	 * picture, so they must agree on its length, beyond 2048 as well.
+	 */
+	for (unsigned int codec = 1; codec <= 2; codec++) {
+		struct ave_session session = {};
+		struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+
+		params(&session.p, codec, 640, 360);
+		session.p.bframes = false;
+		session.p.rc_mode = 3;
+		session.p.gop = 5000;
+		session.p.picture_qp = true;
+		start(&ctx);
+		session.frames = 2048;
+		session.since_key = 2048;
+		assert(!ave_next_is_key(&session, false));
+		session.since_key = get_unaligned_le32(wire + 0x36e8);
+		assert(session.since_key == 5000 && ave_next_is_key(&session, false));
+		ave_sess_free_bufs(&dev, &session);
+	}
+}
+
 static void facts(void)
 {
 	struct ave_dev dev = { .variant = &test_variant,
@@ -708,6 +772,7 @@ int main(int argc, char **argv)
 	t6050_avc_metadata(1152, 2048, 262144);
 	block_maps();
 	intra_refresh_commands();
+	picture_qps();
 	facts();
 #else
 	(void)test_regs;

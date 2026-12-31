@@ -1362,12 +1362,26 @@ void ave_refresh_rows(const struct ave_params *p, u32 pos, u32 *first, u32 *end)
 	*end = min((pos + 1) * rows / p->intra_refresh + guard, rows);
 }
 
+bool ave_picture_qp_supported(const struct ave_fw_layout *fw)
+{
+	return fw && fw->process[0].picture_qp && fw->process[1].picture_qp;
+}
+
+/* Whether the next picture is a key picture. The firmware counts the GOP. */
+bool ave_next_is_key(const struct ave_session *sess, bool force_key)
+{
+	return !sess->frames || force_key || sess->p.intra_only ||
+	       sess->since_key >= sess->p.gop;
+}
+
 bool ave_intra_refresh_supported(const struct ave_fw_layout *fw)
 {
 	return fw && fw->process[0].block_map_on && fw->process[1].block_map_on;
 }
 
 #define AVE_PROC_TIMESCALE 14400000ULL
+/* Process rc_update: take the picture's QP in a constant QP session. */
+#define AVE_RC_UPDATE_QP BIT(1)
 #define AVE_PROC_SHDR_ENTRIES 256
 #define AVE_PROC_SHDR_STRIDE 0x400
 #define AVE_PROC_FORCED_TYPE 2
@@ -1625,6 +1639,11 @@ int ave_build_process_planes(struct ave_ctx *ctx, u8 *cmd, size_t len,
 	if (l->low_delay)
 		ave_put32(cmd, l->low_delay,
 			  p->bframes ? 0 : AVE_PROC_LOW_DELAY);
+	if (p->picture_qp) {
+		ave_put32(cmd, l->rc_update, AVE_RC_UPDATE_QP);
+		ave_put32(cmd, l->picture_qp, ave_next_is_key(sess, force_key) ?
+			  sess->qps.key : sess->qps.inter);
+	}
 	if (p->intra_refresh) {
 		u32 first = 0, end = 0;
 

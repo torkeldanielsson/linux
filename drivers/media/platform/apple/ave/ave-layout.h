@@ -356,6 +356,11 @@ struct ave_proc_layout {
 	 * described at ave_block_map_fill().
 	 */
 	u32 block_map_on, block_map;
+	/*
+	 * Rate control changes that come with this picture: a u32 of
+	 * AVE_RC_UPDATE_* flags and the new QP of a constant QP session.
+	 */
+	u32 rc_update, picture_qp;
 	/* HEVC only: u8; one transcoder writes directly to the coded buffer. */
 	u32 hevc_single_transcoder;
 	/* HEVC only: nonzero selects the explicit short-term RPS in Process. */

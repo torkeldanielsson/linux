@@ -85,6 +85,16 @@ well keeps damage below from being predicted back into the clean part. Every
 clip tried from 720p to 2160p was then bit-exact again after one full sweep;
 48 lines (H.264) and 32 lines (HEVC) were not enough.
 
+QP of a picture
+---------------
+
+In a session with constant QP (Start rate control mode 3), a Process command can
+bring a new QP. On T6050 26B123 (TEXT CRC ``d33ed3b4``) bit 1 of the u32 at
+H.264 Process +0x1330 or HEVC Process +0x1ad8 makes the firmware read a u32 QP
+at +0x133c or +0x1ae4. It applies to that picture and stays until the next
+change. Read back from the slice headers, every picture had the QP of its own
+command.
+
 HEVC reference picture set 0 of the SPS
 ---------------------------------------
 
