@@ -296,9 +296,9 @@ static unsigned int avd_qfw_max_inflight(struct avd_dev *avd)
 
 /*
  * ABI: any fatal word or I/O status needs a whole-queue reset. @culprit is the
- * frame the decoder failed on, or NULL if the firmware doesn't tell. The
- * watchdog blames the frame due first, so that one is due just before the
- * others that the reset cuts off.
+ * frame the decoder failed on, or NULL if the firmware doesn't tell, which
+ * puts the blame on all. The watchdog blames the frame due first, so that one
+ * is due just before the others that the reset cuts off.
  */
 static void avd_qfw_fail_all(struct avd_dev *avd, const struct avd_frame *culprit)
 {
@@ -311,8 +311,10 @@ static void avd_qfw_fail_all(struct avd_dev *avd, const struct avd_frame *culpri
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		struct avd_frame *f = &avd->frames[i];
 
-		if (f->state == AVD_FRAME_SUBMITTED)
-			f->deadline = f == culprit ? now - 1 : now;
+		if (f->state != AVD_FRAME_SUBMITTED)
+			continue;
+		f->deadline = f == culprit ? now - 1 : now;
+		f->hw_failed |= !culprit;
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
@@ -376,7 +378,7 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 	u32 codec = f->cmd[0], vp = 0, kick, cont, mask, extra = f->cmd[1];
 	u32 *words = f->prog->cpu;
 	void __iomem *d = avd_qfw_desc(q, f->idx);
-	unsigned long flags, now;
+	unsigned long flags;
 	unsigned int i;
 	bool failed;
 	int ret;
@@ -463,15 +465,7 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 	if (ret) {
 		dev_err_ratelimited(avd->dev, "queue: program stream failed: %d\n", ret);
 		/* The descriptor is already posted: only a reset releases it. */
-		spin_lock_irqsave(&avd->queue_lock, flags);
-		q->failed = true;
-		now = jiffies;
-		f->deadline = now;
-		for (i = 0; i < AVD_MAX_FRAMES; i++)
-			if (avd->frames[i].state == AVD_FRAME_SUBMITTED)
-				avd->frames[i].deadline = now;
-		spin_unlock_irqrestore(&avd->queue_lock, flags);
-		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+		avd_qfw_fail_all(avd, NULL);
 	}
 	return 0;
 }

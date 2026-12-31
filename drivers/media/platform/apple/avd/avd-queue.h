@@ -44,6 +44,8 @@ struct avd_frame {
 	 * it off.
 	 */
 	bool hw_failed;
+	/* A reset cut this frame off and it waits to be done over. */
+	bool resend;
 
 	struct avd_ctx *ctx;
 	struct vb2_v4l2_buffer *src;	/* OUTPUT, held until retire */

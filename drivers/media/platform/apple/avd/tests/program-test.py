@@ -91,7 +91,7 @@ struct avd_qfw;
 #define kvfree(p) free(p)
 struct avd_buf { void *cpu; dma_addr_t addr; size_t size; };
 struct avd_frame { unsigned int idx; struct avd_buf *prog; size_t prog_words;
-                   dma_addr_t fifo_iova; u32 cmd[24], tag; unsigned long deadline; int state,status;
+                   dma_addr_t fifo_iova; u32 cmd[24], tag; unsigned long deadline; bool hw_failed; int state,status;
                    bool skip_vp_done; struct avd_ctx *ctx; };
 struct avd_segment { u32 instructions[AVD_MAX_INST]; size_t num; };
 struct avd_job { struct avd_segment *segments; unsigned int num, codec; size_t max, cap; bool overflow; };
@@ -1105,8 +1105,9 @@ static unsigned int reports;
 #define dev_err_ratelimited(d,fmt,...) do { (void)(d); if(!strcmp((fmt),"queue: fatal completion, reset requested\n")) { assert(reset_requested && !avd->queue_lock); reports++; } } while (0)
 '''
     code.write_text(PRELUDE + helpers + inst + h264 + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_alloc_bufs') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_drop_bank_slices') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_release_bank') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_pick_bank') + builder + wire + regs + config + report_check +
-                    function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit') +
-                    function(qfw, 'avd_qfw_fail_all') + function(qfw, 'avd_qfw_irq') + MAIN)
+                    function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_fail_all') +
+                    function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit') +
+                    function(qfw, 'avd_qfw_irq') + MAIN)
     exe = out / 'program-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra',
                     '-Werror', '-Wno-sign-compare', '-Wno-unused-function',

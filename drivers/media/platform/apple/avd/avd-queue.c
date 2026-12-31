@@ -354,7 +354,29 @@ static void avd_settle(struct avd_dev *avd)
 	}
 }
 
-/* A reset invalidates every firmware-owned slot, including other clients. */
+/*
+ * Whether a frame that a reset cut off can be sent again. For H.264 and HEVC
+ * its program, buffers and references are all still there, and the decoder
+ * writes the whole picture anew. VP9 and AV1 frames also read state that a
+ * later one may have overwritten: decoded again, they came out wrong without
+ * an error. A stream that closes only waits for its frames to be gone.
+ */
+static bool avd_frame_can_resend(const struct avd_dev *avd, const struct avd_frame *f)
+{
+	u32 fourcc = f->ctx->coded_fmt_desc->fourcc;
+
+	return !avd_backend_is_apple(avd) && !avd->stopping && !f->ctx->draining &&
+	       !f->hw_failed && !f->status &&
+	       (fourcc == V4L2_PIX_FMT_H264_SLICE || fourcc == V4L2_PIX_FMT_HEVC_SLICE) &&
+	       (f->state == AVD_FRAME_SUBMITTED || f->state == AVD_FRAME_RESERVED ||
+		f->state == AVD_FRAME_PREPARING);
+}
+
+/*
+ * A reset invalidates every firmware-owned slot, including other clients. The
+ * frames that aren't to blame for it are sent again where that is possible;
+ * the others fail with @status.
+ */
 static void avd_reset_queue(struct avd_dev *avd, int status)
 {
 	struct avd_ctx *ctx;
@@ -412,6 +434,20 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 
 		if (f->state == AVD_FRAME_FREE)
 			continue;
+		if (!ret && avd_frame_can_resend(avd, f)) {
+			/*
+			 * The frame may have waited for one stage of the one
+			 * before it, which starts over too: wait for all of it.
+			 */
+			f->dep = AVD_DEP_PREV_DONE;
+			/* submit_work still owns a PREPARING slot and sends it. */
+			if (f->state == AVD_FRAME_SUBMITTED) {
+				f->state = AVD_FRAME_RESERVED;
+				f->resend = true;
+			}
+			f->deadline = jiffies + AVD_FRAME_TIMEOUT;
+			continue;
+		}
 		/*
 		 * A slot attaching its CAPTURE dma_resv fence outside
 		 * queue_mutex is still owned by submit_work; record the error
@@ -446,7 +482,8 @@ static int avd_send_frame(struct avd_dev *avd, struct avd_frame *f)
 	unsigned long flags;
 	int ret;
 
-	if (!avd_slot_submit_first(avd->frames, f))
+	if (!avd_slot_submit_first(avd->frames, f) ||
+	    !avd_slot_resend_first(avd->frames, f))
 		return -EBUSY;
 	if (f->dep == AVD_DEP_PREV_DONE && !avd_slot_first(avd->frames, f))
 		return -EBUSY;
@@ -481,14 +518,14 @@ static void avd_queue_worker(struct work_struct *work)
 	struct avd_ctx *ctx;
 	unsigned long flags, now;
 	unsigned int i;
-	bool pending;
+	bool pending, busy = false;
 	unsigned long delay = AVD_FRAME_TIMEOUT;
 
 	mutex_lock(&avd->queue_mutex);
 	if (avd->stopping)
 		goto unlock;
 	/*
-	 * The reset fails every unfinished frame, but only the one that hung the decoder caused
+	 * The reset hits every unfinished frame, but only the one that hung the decoder caused
 	 * it. That is the submitted one due first: this can run a while after its deadline, when
 	 * frames that were stuck behind it are overdue too.
 	 */
@@ -497,17 +534,21 @@ static void avd_queue_worker(struct work_struct *work)
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		struct avd_frame *f = &avd->frames[i];
 
-		if (avd_slot_expired(f, now) && (!t || avd_slot_blamed_before(f, t)))
-			t = f;
+		busy |= f->state == AVD_FRAME_SUBMITTED ||
+			(f->state == AVD_FRAME_DONE && avd_slot_first(avd->frames, f));
 	}
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		struct avd_frame *f = &avd->frames[i];
 
-		/* An error the firmware can't tie to a frame makes all of them due at once. */
-		if (t && t->state == AVD_FRAME_SUBMITTED && f->state == AVD_FRAME_SUBMITTED &&
-		    f->deadline == t->deadline)
-			f->hw_failed = true;
+		/* A frame can wait for as long as the decoder has others. */
+		if (busy && f->state == AVD_FRAME_RESERVED)
+			f->deadline = now + AVD_FRAME_TIMEOUT;
+		if (avd_slot_expired(f, now) && (!t || avd_slot_blamed_before(f, t)))
+			t = f;
 	}
+	/* The one to blame always fails: every reset leaves fewer frames to send again. */
+	if (t)
+		t->hw_failed = true;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	if (t) {
 		dev_err(avd->dev, "frame tag %#x timed out (%p4cc, state %d, %u in flight, %s)\n",
@@ -842,7 +883,7 @@ static void avd_queue_submit_work(struct work_struct *work)
 		if (f->status || avd->stopping || ctx->draining ||
 		    READ_ONCE(avd->faulted) || ctx->broken ||
 		    (avd->rest_until && time_before(jiffies, avd->rest_until)) ||
-		    avd->fw_generation != saved_gen ||
+		    (avd->fw_generation != saved_gen && !avd_frame_can_resend(avd, f)) ||
 		    f->state != AVD_FRAME_PREPARING) {
 			if (!f->status)
 				f->status = avd->stopping ? -ESHUTDOWN : -ECANCELED;
