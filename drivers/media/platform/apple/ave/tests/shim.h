@@ -29,6 +29,10 @@ typedef uint64_t dma_addr_t;
 #define DIV_ROUND_UP(x, a) (((x) + (a) - 1) / (a))
 #define ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
 #define IS_ALIGNED(x, a) (!((x) & ((typeof(x))(a) - 1)))
+#define PAGE_ALIGN(x) ALIGN((size_t)(x), SZ_16K)
+#define SZ_1G 0x40000000U
+#define PFN_PHYS(x) ((u64)(x) << 14)
+#define min(x, y) ({ typeof(x) __x = (x); typeof(y) __y = (y); __x < __y ? __x : __y; })
 #define max(x, y) ((x) > (y) ? (x) : (y))
 #define max_t(t, x, y) ((t)(x) > (t)(y) ? (t)(x) : (t)(y))
 #define min_t(t, x, y) ({ t __x = (x), __y = (y); __x < __y ? __x : __y; })
@@ -67,7 +71,13 @@ static inline int test_and_set_bit(int nr, unsigned long *p)
 	set_bit(nr, p);
 	return old;
 }
-struct iommu_domain { unsigned int type; };
+
+struct iommu_domain {
+	unsigned int type;
+	struct { u64 aperture_start, aperture_end; } geometry;
+};
+
+#define totalram_pages() (SZ_1G / SZ_16K)
 #define iommu_get_domain_for_dev(d) ((void)(d), (struct iommu_domain *)NULL)
 #define iommu_flush_iotlb_all(d) ((void)(d))
 static inline void sort(void *p, size_t n, size_t size,

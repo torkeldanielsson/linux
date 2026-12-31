@@ -734,6 +734,10 @@ struct ave_session {
 	bool nudged; /* Complete sent because input stopped */
 	unsigned long progress; /* jiffies of the last frame sent or answered */
 	unsigned long answer_time; /* longest wait for an answer so far, in jiffies */
+	u64 held; /* bytes of the buffers above */
+	bool clean; /* every frame and the Close were answered */
+	bool second_hand; /* has buffers of a stopped session */
+	bool reusable; /* stopped: a new session may take the buffers */
 };
 
 struct ave_ctx {
@@ -946,6 +950,7 @@ int ave_sess_decode_result(const struct ave_fw_layout *fw, enum ave_codec codec,
 struct ave_session *ave_sess_create(struct ave_ctx *ctx);
 void ave_sess_destroy(struct ave_ctx *ctx);
 void ave_sess_reap(struct ave_dev *ave);
+bool ave_sess_stopped_full(struct ave_dev *ave);
 int ave_sess_free_slot(struct ave_session *sess);
 void ave_sess_reply(struct ave_dev *ave, const struct ave_reply *reply);
 int ave_sess_input(struct ave_ctx *ctx, unsigned int slot,

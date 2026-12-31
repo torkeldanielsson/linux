@@ -403,6 +403,12 @@ struct ave_fw_layout {
 	 * has been shown to encode without B-frames and at other rates too.
 	 */
 	bool any_gop;
+	/*
+	 * A new session may take over the buffers of one that was closed while
+	 * the firmware kept running. Set where these were seen to stay unwritten
+	 * after Close.
+	 */
+	bool reuse_stopped;
 };
 
 extern const struct ave_fw_abi ave_abi_9003, ave_abi_6070;

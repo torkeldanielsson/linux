@@ -117,9 +117,44 @@ static void ave_6070_working_sizes_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, recon.bytes, 0x331c00U);
 }
 
+static void ave_reuse_fits_test(struct kunit *test)
+{
+	KUNIT_EXPECT_TRUE(test, ave_reuse_fits(SZ_64K, SZ_64K, 0));
+	KUNIT_EXPECT_FALSE(test, ave_reuse_fits(SZ_64K, SZ_32K, 0));
+	/* up to twice as large, not more */
+	KUNIT_EXPECT_TRUE(test, ave_reuse_fits(SZ_64K, SZ_128K, 0));
+	KUNIT_EXPECT_FALSE(test, ave_reuse_fits(SZ_64K, SZ_128K + SZ_16K, 0));
+	/* the smallest wins, the first of two equal ones stays */
+	KUNIT_EXPECT_TRUE(test, ave_reuse_fits(SZ_64K, SZ_64K + SZ_16K, SZ_128K));
+	KUNIT_EXPECT_FALSE(test, ave_reuse_fits(SZ_64K, SZ_128K, SZ_64K + SZ_16K));
+	KUNIT_EXPECT_FALSE(test, ave_reuse_fits(SZ_64K, SZ_64K, SZ_64K));
+}
+
+static void ave_stopped_too_much_test(struct kunit *test)
+{
+	const u64 ram = 64ULL * SZ_1G, window = 4ULL * SZ_1G;
+
+	/* two may always wait, whatever they hold and however little there is */
+	KUNIT_EXPECT_FALSE(test, ave_stopped_too_much(0, 2, 0, ram, window));
+	KUNIT_EXPECT_FALSE(test, ave_stopped_too_much(1, 2, U64_MAX, ram, window));
+	KUNIT_EXPECT_FALSE(test, ave_stopped_too_much(1, 2, 1, 0, window));
+	/* more only below a quarter of the window */
+	KUNIT_EXPECT_FALSE(test, ave_stopped_too_much(2, 2, SZ_1G - 1, ram, window));
+	KUNIT_EXPECT_TRUE(test, ave_stopped_too_much(2, 2, SZ_1G, ram, window));
+	KUNIT_EXPECT_FALSE(test, ave_stopped_too_much(50, 2, SZ_512M, ram, window));
+	/* or a sixteenth of the memory, if that is less */
+	KUNIT_EXPECT_TRUE(test, ave_stopped_too_much(2, 2, SZ_512M, 8ULL * SZ_1G, window));
+	KUNIT_EXPECT_FALSE(test, ave_stopped_too_much(2, 2, SZ_512M - 1, 8ULL * SZ_1G, window));
+	/* without a known window the memory alone counts */
+	KUNIT_EXPECT_FALSE(test, ave_stopped_too_much(2, 2, 2ULL * SZ_1G, ram, 0));
+	KUNIT_EXPECT_TRUE(test, ave_stopped_too_much(2, 2, 4ULL * SZ_1G, ram, 0));
+}
+
 static struct kunit_case ave_sizes_tests[] = {
 	KUNIT_CASE_PARAM(ave_lfs_ref_test, ave_size_gen_params),
 	KUNIT_CASE(ave_6070_working_sizes_test),
+	KUNIT_CASE(ave_reuse_fits_test),
+	KUNIT_CASE(ave_stopped_too_much_test),
 	{ }
 };
 

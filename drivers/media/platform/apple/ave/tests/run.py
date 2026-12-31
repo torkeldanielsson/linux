@@ -101,7 +101,16 @@ def build(src, out, baseline):
             while line.endswith('\\'):
                 line = next(lines)
                 code += line + '\n'
-    for name in ('ave_buf_req_cmp', 'ave_req', 'ave_sess_alloc', 'ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_free_bufs', 'ave_sess_reply'):
+    if not baseline or 'ave_sess_take_bufs(' in session:
+        code += 'static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess);\n'
+        for name in ('ave_buf_req_cmp', 'ave_req', 'ave_sess_reqs', 'ave_sess_stopped_bytes',
+                     'ave_sess_stopped_full', 'ave_sess_take_bufs', 'ave_sess_alloc',
+                     'ave_sess_put_inputs', 'ave_sess_quarantine'):
+            code += function(session, name)
+    else:
+        for name in ('ave_buf_req_cmp', 'ave_req', 'ave_sess_alloc'):
+            code += function(session, name)
+    for name in ('ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_free_bufs', 'ave_sess_reply'):
         code += function(session, name)
     if not baseline:
         fw = (src / 'ave-fw.c').read_text()

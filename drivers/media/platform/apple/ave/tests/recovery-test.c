@@ -1020,6 +1020,109 @@ static void quarantine_churn(void)
 	assert(!ave.failed_sessions && !ave.failed_count);
 }
 
+#ifdef TEST_AVE_REUSE
+/*
+ * Which stopped sessions a new one may take the memory of: those that were
+ * closed with every frame, Complete and Close answered, and those that never
+ * reached the firmware but have such memory already. The first also give the
+ * client's pictures back at once.
+ */
+static void stopped_reuse(void)
+{
+	static const struct ave_fw_layout layout = {
+		.abi = &test_abi, .encode_ready = true, .max_slots = 2,
+		.reuse_stopped = true,
+	};
+	static const struct {
+		bool drain;
+		int complete, settle, close;
+		unsigned int busy;
+		bool broken, reusable;
+	} ends[] = {
+		{ .reusable = true },
+		{ .drain = true, .reusable = true },
+		{ .close = -ETIMEDOUT },
+		{ .drain = true, .complete = -ETIMEDOUT },
+		{ .drain = true, .settle = -ETIMEDOUT },
+		{ .busy = 1 },
+		{ .broken = true },
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(ends); i++) {
+		struct vb2_v4l2_buffer input = {};
+		struct vb2_buffer *vb = &input.vb2_buf;
+		struct ave_session *sess;
+
+		init();
+		owners();
+		ave.layout = &layout;
+		sess = ctx[1].sess;
+		vb->num_planes = 1;
+		vb->planes[0].mem_priv = ave_vb2_memops.alloc(vb, &dev, SZ_16K);
+		assert(!IS_ERR(vb->planes[0].mem_priv));
+		submit_ctx = &ctx[1];
+		submit_slot = 0;
+		mutex_lock(&ave.hw_lock);
+		assert(!test_cmd_process(&ctx[1], 0, &input, 0, 0, false, false));
+		assert(test_slot_has_input(&sess->slot[0]));
+		sess->busy = ends[i].busy;
+		/* The answer to a picture ends the use of its memory. */
+		if (!sess->busy) {
+			struct test_mapping *m = sess->slot[0].input_mem[0]->priv;
+
+			m->firmware_visible = false;
+		}
+		complete_result = ends[i].complete;
+		settle_result = ends[i].settle;
+		close_result = ends[i].close;
+		if (ends[i].broken)
+			ave.fw_state = AVE_FW_BROKEN;
+		ave_session_close(&ctx[1], ends[i].drain);
+		mutex_unlock(&ave.hw_lock);
+		/* STREAMOFF: the client frees its picture. */
+		ave_vb2_memops.put(vb->planes[0].mem_priv);
+		assert(!mapping_frees);
+		ave_sess_destroy(&ctx[1]);
+		assert(!freed && ave.failed_sessions == sess);
+		assert(sess->reusable == ends[i].reusable);
+		assert(mapping_frees == ends[i].reusable);
+		mutex_lock(&ave.hw_lock);
+		ave.sessions[0] = NULL;
+		mutex_unlock(&ave.hw_lock);
+		ave_sess_destroy(&ctx[0]);
+		mutex_lock(&ave.hw_lock);
+		stop_seen = true;	/* test cleanup only */
+		power_seen = true;
+		ave_sess_reap(&ave);
+		mutex_unlock(&ave.hw_lock);
+		assert(freed == 2 && mapping_frees == 1);
+	}
+
+	/* A session that never started keeps second hand memory, no other. */
+	for (unsigned int second_hand = 0; second_hand < 2; second_hand++) {
+		init();
+		ave.layout = &layout;
+		ave.fw_state = AVE_FW_RUNNING;
+		ctx[1].sess = calloc(1, sizeof(*ctx[1].sess));
+		assert(ctx[1].sess);
+		ctx[1].sess->hdr.cpu = (void *)1;
+		ctx[1].sess->second_hand = second_hand;
+		/* The firmware never saw new memory: free it at once. */
+		stop_seen = !second_hand;
+		power_seen = !second_hand;
+		ave_sess_destroy(&ctx[1]);
+		assert(freed == !second_hand && ave.failed_count == second_hand);
+		assert(!second_hand || ave.failed_sessions->reusable);
+		mutex_lock(&ave.hw_lock);
+		stop_seen = true;
+		power_seen = true;
+		ave_sess_reap(&ave);
+		mutex_unlock(&ave.hw_lock);
+		assert(freed == 1);
+	}
+}
+#endif
+
 /*
  * Without a reset proof the reap keeps every stopped session for the whole
  * boot, so sessions started one at a time would pile up with none running
@@ -1811,6 +1914,10 @@ int main(void)
 	cpu_dart_filter();
 	quarantine_churn();
 	quarantine_no_witness();
+#ifdef TEST_AVE_REUSE
+	stopped_reuse();
+	puts("ok: only the memory of properly closed sessions is used again");
+#endif
 	dart_audit_before_mailbox();
 	session_lifetime();
 	unconfirmed_close();

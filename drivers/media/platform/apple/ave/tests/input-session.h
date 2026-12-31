@@ -4,6 +4,7 @@ struct ave_session {
 	struct ave_params p;
 	struct ave_slot slot[1];
 	bool copy_noted;
+	u64 held;
 };
 
 struct ave_dev { struct device *dev; };

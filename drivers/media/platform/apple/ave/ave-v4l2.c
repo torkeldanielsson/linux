@@ -1009,6 +1009,7 @@ static void ave_session_close(struct ave_ctx *ctx, bool drain)
 
 			err = err ?: cerr;
 		}
+		sess->clean = !err && !sess->busy && ave->fw_state == AVE_FW_RUNNING;
 		/*
 		 * An MCTF session whose Complete or Close went unanswered, or
 		 * with frames still out, stays live in the firmware: fail the
@@ -1051,20 +1052,21 @@ static int ave_session_attach(struct ave_ctx *ctx)
 	}
 	/*
 	 * A session stopped beside a running one keeps its memory until the
-	 * last session ends and the coprocessor loses power (ave_sess_reap()).
-	 * Starting and stopping sessions next to one that stays open would
-	 * keep all of it: once as many stopped sessions wait as the encoder
-	 * runs at once, refuse another before the firmware is given anything.
-	 * Without a reset proof (witness_unusable) the reap never frees them
-	 * this boot, so then the limit holds with no session running too.
+	 * last session ends and the coprocessor loses power (ave_sess_reap())
+	 * or a new session takes it over (ave_sess_take_bufs()). Starting and
+	 * stopping sessions next to one that stays open could still keep
+	 * more and more of it: once that is too much, refuse another before
+	 * the firmware is given anything. Without a reset proof
+	 * (witness_unusable) the reap never frees them this boot, so then the
+	 * limit holds with no session running too.
 	 */
-	if (ave->witness_unusable && ave->failed_count >= AVE_MAX_SESSIONS) {
+	if (ave->witness_unusable && ave_sess_stopped_full(ave)) {
 		dev_warn_once(ave->dev,
 			      "%u stopped sessions wait for a reset proof this firmware does not give; not starting more\n",
 			      ave->failed_count);
 		return -EBUSY;
 	}
-	if (ave_session_count(ave) && ave->failed_count >= AVE_MAX_SESSIONS) {
+	if (ave_session_count(ave) && ave_sess_stopped_full(ave)) {
 		dev_err_ratelimited(ave->dev,
 				    "%u stopped sessions wait for the encoder to power off; not starting another\n",
 				    ave->failed_count);
@@ -1081,6 +1083,7 @@ static int ave_session_attach(struct ave_ctx *ctx)
 
 	sess->index = idx;
 	sess->frames = 0;
+	sess->clean = false;
 	sess->nudged = false;
 	ave->sessions[idx] = ctx;
 	ave_usage_session_begin(&ave->usage);

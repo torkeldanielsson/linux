@@ -445,6 +445,7 @@ const struct ave_fw_layout ave_layout_t6050_26b123 = {
 	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 1)
 	.start[1].hevc_rps = 0xe0d8,
 	.any_gop = true,
+	.reuse_stopped = true,
 };
 
 /*
