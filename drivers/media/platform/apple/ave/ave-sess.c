@@ -338,8 +338,14 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	 * P frames only (low delay), or (H.264) intra only.
 	 */
 	p->intra_only = p->codec == AVE_CODEC_H264 && ctx->gop_size == 1;
-	p->bframes = !baseline && !p->intra_only && ctx->b_frames;
-	p->reorder_off = !ctx->b_frames;
+	/*
+	 * A refresh sweep only cleans pictures predicted from the one before,
+	 * so it runs without B-frames.
+	 */
+	p->intra_refresh = p->intra_only ? 0 : ctx->intra_refresh;
+	p->bframes = !baseline && !p->intra_only && !p->intra_refresh &&
+		     ctx->b_frames;
+	p->reorder_off = !ctx->b_frames || p->intra_refresh;
 	p->refs = p->intra_only ? 1 : p->bframes ? 5 : 2;
 	p->slots = p->bframes ? 5 : 3;
 	/*
@@ -425,9 +431,9 @@ struct ave_buf_req {
 };
 
 #define AVE_MAX_BUF_REQS \
-	(3 + 5 * AVE_MAX_REFS + AVE_6070_LOWRES_RESULTS + 4 + \
+	(3 + 6 * AVE_MAX_REFS + AVE_6070_LOWRES_RESULTS + 4 + \
 	 4 * AVE_NEIGHBOUR_SETS + \
-	 2 * AVE_ENTROPY_SETS * AVE_TILE_BUFS + 4 + 4 * AVE_MAX_SLOTS)
+	 2 * AVE_ENTROPY_SETS * AVE_TILE_BUFS + 4 + 5 * AVE_MAX_SLOTS)
 
 static int ave_buf_req_cmp(const void *a, const void *b)
 {
@@ -632,6 +638,9 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 	for (unsigned int s = 0; s < p->slots; s++) {
 		ave_req(r, &n, &sess->slot[s].coded, p->coded_cap, 0, 0);
 		ave_req(r, &n, &sess->slot[s].meta, fw->meta_bytes, 0, 0);
+		if (p->intra_refresh)
+			ave_req(r, &n, &sess->slot[s].block_map,
+				ave_block_map_size(p), 0, 0);
 		/* J700 has HEVC slice headers; 26A428 has a new small slot buffer. */
 		if (fw->counted) {
 			ave_req(r, &n, &sess->slot[s].extra, SZ_16K, 0, 0);
@@ -921,6 +930,7 @@ static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess)
 		ave_free(ave, &sess->slot[s].meta);
 		ave_free(ave, &sess->slot[s].aux);
 		ave_free(ave, &sess->slot[s].extra);
+		ave_free(ave, &sess->slot[s].block_map);
 		ave_free(ave, &sess->slot[s].bounce);
 		for (unsigned int i = 0; i < ARRAY_SIZE(sess->slot[s].input_mem); i++) {
 			ave_vb2_put(sess->slot[s].input_mem[i]);
@@ -1102,6 +1112,7 @@ static void ave_sess_log_map(struct ave_dev *ave, struct ave_session *sess)
 		ave_log_buf(ave, "coded", i, &sess->slot[i].coded);
 		ave_log_buf(ave, "meta", i, &sess->slot[i].meta);
 		ave_log_buf(ave, "aux", i, &sess->slot[i].aux);
+		ave_log_buf(ave, "block_map", i, &sess->slot[i].block_map);
 	}
 }
 

@@ -599,6 +599,7 @@ struct ave_params {
 	bool intra_only;
 	bool reorder_off; /* the client asked for no B-frames */
 	u32 gop;
+	u32 intra_refresh; /* pictures per refresh sweep; 0: off */
 	u32 rc_mode; /* AVE_RC_* */
 	u32 bitrate;
 	u32 bitrate_peak; /* 0: default twice the average bit rate */
@@ -625,6 +626,7 @@ struct ave_slot {
 	struct ave_buf meta;
 	struct ave_buf aux; /* H.264 per-frame buffer, HEVC slice headers */
 	struct ave_buf extra; /* counted layout: per-slot 16 KiB buffer */
+	struct ave_buf block_map; /* intra refresh: per-block control of this frame */
 	struct ave_buf bounce; /* input copied to the encoder's stride */
 	struct vb2_v4l2_buffer *src;
 	struct vb2_v4l2_buffer *dst; /* MCTF: the firmware writes the frame here */
@@ -717,6 +719,7 @@ struct ave_session {
 	unsigned int done_count;
 	unsigned int busy;
 	u32 frames; /* Process commands sent */
+	u32 refresh_pos; /* pictures into the current intra refresh sweep */
 	u32 client;
 	u64 token; /* command order token, per session */
 	unsigned int index; /* in ave_dev.sessions[] */
@@ -756,6 +759,7 @@ struct ave_ctx {
 	u32 bitrate;
 	u32 bitrate_peak;
 	u32 gop_size;
+	u32 intra_refresh;
 	u32 b_frames;
 	u32 h264_profile;
 	u32 h264_level;
@@ -906,6 +910,12 @@ int ave_build_start(struct ave_ctx *ctx, u8 *cmd, size_t len);
 int ave_build_process_planes(struct ave_ctx *ctx, u8 *cmd, size_t len,
 			     unsigned int slot, dma_addr_t y, dma_addr_t uv,
 			     u32 bitrate, bool force_key, bool last);
+/* Longest intra refresh sweep offered, in pictures. */
+#define AVE_INTRA_REFRESH_MAX 1024
+size_t ave_block_map_size(const struct ave_params *p);
+void ave_block_map_fill(const struct ave_params *p, __le32 *map, u32 first, u32 end);
+void ave_refresh_rows(const struct ave_params *p, u32 pos, u32 *first, u32 *end);
+bool ave_intra_refresh_supported(const struct ave_fw_layout *fw);
 int ave_build_process(struct ave_ctx *ctx, u8 *cmd, size_t len,
 		      unsigned int slot, dma_addr_t input, u32 bitrate,
 		      bool force_key, bool last);

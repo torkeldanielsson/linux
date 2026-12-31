@@ -7,7 +7,6 @@
  */
 #define PAGE_SIZE 4096UL
 #define PAGE_ALIGN(x) ALIGN((size_t)(x), PAGE_SIZE)
-#define min(x, y) ((x) < (y) ? (x) : (y))
 #define SZ_16K_ALIGNED 0x4000UL
 
 #define VB2_MAX_PLANES 8

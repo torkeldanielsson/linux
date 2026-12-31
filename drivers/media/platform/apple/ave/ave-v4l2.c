@@ -633,6 +633,9 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
 		ctx->gop_size = ctrl->val;
 		break;
+	case V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD:
+		ctx->intra_refresh = ctrl->val;
+		break;
 	case V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME: {
 		const struct ave_fw_layout *fw = ctx->ave->layout;
 		enum ave_codec codec = ave_ctx_codec(ctx);
@@ -674,6 +677,7 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED:
 		ctx->prioritize_speed = ctrl->val;
 		break;
+	case V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE:
 	case V4L2_CID_MPEG_VIDEO_HEADER_MODE:
 	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
 		break;
@@ -702,7 +706,7 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 	const struct v4l2_ctrl_ops *ops = &ave_ctrl_ops;
 	struct v4l2_ctrl *c;
 
-	v4l2_ctrl_handler_init(hdl, 19);
+	v4l2_ctrl_handler_init(hdl, 21);
 
 	/*
 	 * A 6070 layout without rate_control runs constant quality only;
@@ -735,6 +739,21 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_BITRATE_PEAK, 0, 200000000, 1, 0);
 	/* 0 means no limit; the firmware then uses 120 frames. */
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_GOP_SIZE, 0, 65535, 1, 30);
+	/*
+	 * Rolling intra refresh: every period, one sweep of intra coded rows
+	 * replaces the whole picture. After a lost picture the stream is exact
+	 * again when the next full sweep ends, without a key frame. Sessions
+	 * with it have no B-frames.
+	 */
+	if (ave_intra_refresh_supported(ctx->ave->layout)) {
+		v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD,
+				  0, AVE_INTRA_REFRESH_MAX, 1, 0);
+		v4l2_ctrl_new_std_menu(hdl, ops,
+				       V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE,
+				       V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE_CYCLIC,
+				       ~BIT(V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE_CYCLIC),
+				       V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD_TYPE_CYCLIC);
+	}
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 0, 0, 0, 0);
 	/*
 	 * The firmware either uses up to three B-frames (reordering them

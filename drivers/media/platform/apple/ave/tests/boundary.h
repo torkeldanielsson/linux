@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Only the hardware/IPC boundary is mocked. The test uses real session types. */
+typedef u32 __le32;
+#define cpu_to_le32(v) ((__le32)(v))
+
 struct ave_dev {
 	struct ave_ctx *sessions[AVE_MAX_SESSIONS];
 	u32 next_client, text_crc, data_crc;
@@ -79,6 +82,7 @@ static void ave_free(struct ave_dev *ave, struct ave_buf *buf)
 {
 	if (buf->cpu)
 		free_count++;
+	free(buf->cpu);
 	memset(buf, 0, sizeof(*buf));
 }
 
@@ -91,7 +95,9 @@ static int ave_alloc_padded(struct ave_dev *ave, struct ave_buf *buf,
 	buf->dma = next_dma;
 	next_dma += ALIGN(buf->alloc, 0x100000);
 	buf->attrs = attrs;
-	buf->cpu = (void *)1;
+	/* Only what the driver writes needs real memory behind it. */
+	buf->cpu = calloc(1, attrs & DMA_ATTR_NO_KERNEL_MAPPING ? 1 : buf->alloc);
+	assert(buf->cpu);
 	alloc_count++;
 	return 0;
 }
@@ -142,5 +148,8 @@ static void ave_debugfs_save(struct ave_dev *ave, enum ave_codec codec,
 {
 }
 
+#ifndef TEST_BASELINE
+size_t ave_block_map_size(const struct ave_params *p);
+#endif
 static inline void ave_usage_frame_begin(int *u) { }
 static inline void ave_usage_frame_done(int *u) { }

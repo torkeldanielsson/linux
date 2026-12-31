@@ -29,6 +29,7 @@ typedef uint64_t dma_addr_t;
 #define DIV_ROUND_UP(x, a) (((x) + (a) - 1) / (a))
 #define ALIGN(x, a) (((x) + (a) - 1) & ~((a) - 1))
 #define IS_ALIGNED(x, a) (!((x) & ((typeof(x))(a) - 1)))
+#define min(x, y) ({ typeof(x) __x = (x); typeof(y) __y = (y); __x < __y ? __x : __y; })
 #define max(x, y) ((x) > (y) ? (x) : (y))
 #define max_t(t, x, y) ((t)(x) > (t)(y) ? (t)(x) : (t)(y))
 #define min_t(t, x, y) ({ t __x = (x), __y = (y); __x < __y ? __x : __y; })

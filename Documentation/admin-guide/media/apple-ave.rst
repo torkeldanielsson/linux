@@ -135,6 +135,13 @@ Rate control
   fails with ``EOPNOTSUPP``.
 - ``V4L2_CID_MPEG_VIDEO_B_FRAMES`` is 3 or 0. H.264 Baseline and H.264 with a
   GOP size of 1 have no B-frames.
+- ``V4L2_CID_MPEG_VIDEO_INTRA_REFRESH_PERIOD`` codes one part of every picture
+  without reference to others, from the top of the picture to the bottom, and
+  sets how many pictures that takes. A decoder that lost a picture is right
+  again when the first such sweep after the loss has ended, without a key frame.
+  Such streams have no B-frames. Key frames still come after
+  ``V4L2_CID_MPEG_VIDEO_GOP_SIZE`` pictures. The control is there on T6050 with
+  firmware build 26B123, and it is read when streaming starts.
 - "Prioritize Speed Over Quality" is a control of this driver
   (``V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED`` in ``ave.h``), and it is off by
   default. It is for HEVC above 1280x720 with the firmware of macOS 26. With the

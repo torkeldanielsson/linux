@@ -162,6 +162,7 @@ struct ave_start_layout {
 	u32 max_qp2;
 	u32 rc_310;
 	u32 size_class;
+	u32 search_range; /* AVE_SEARCH_*, how far motion vectors reach */
 	u32 coded_w;
 	u32 coded_h;
 	u32 codec_flags;
@@ -202,6 +203,7 @@ struct ave_start_layout {
 	u32 h264_pic_init_qp;
 	u32 h264_deblock;
 	u32 h264_constrained;
+	u32 h264_constrained_copy; /* the second, packed picture structure */
 	u32 h264_redundant;
 	u32 h264_8x8;
 	u32 h264_pps_fw_header;
@@ -308,6 +310,7 @@ struct ave_start_layout {
 	u32 hevc_pps_deblock_present;
 	u32 hevc_pps_fw_header;
 	u32 hevc_pps_header_len;
+	u32 hevc_constrained, hevc_constrained_copy; /* u8 each */
 	u32 hevc_rps;
 	u32 geometry_mode, geometry_depth;
 	u32 profile_idc, level_idc, max_refs_copy, mb_size, mb_height;
@@ -347,6 +350,12 @@ struct ave_proc_layout {
 	u32 crop; /* HEVC only */
 	u32 meta_size, extra, frame_size;
 	u32 low_delay; /* HEVC only: 3 with reordering off */
+	/*
+	 * Per-block coding control: a u8 that makes the firmware read a map
+	 * for this picture and the u64 address of the map. The records are
+	 * described at ave_block_map_fill().
+	 */
+	u32 block_map_on, block_map;
 	/* HEVC only: u8; one transcoder writes directly to the coded buffer. */
 	u32 hevc_single_transcoder;
 	/* HEVC only: nonzero selects the explicit short-term RPS in Process. */
