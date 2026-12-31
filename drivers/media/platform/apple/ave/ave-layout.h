@@ -235,6 +235,9 @@ struct ave_start_layout {
 	u32 h264_vui_max_mv_v;
 	u32 h264_vui_max_reorder;
 	u32 h264_vui_max_dec_buffering;
+	/* Byte-packed SPS of the counted layouts, and the firmware's copy of it. */
+	u32 h264_sps_poc_type[2];
+	u32 h264_sps_vui[2];
 	u32 hevc_pad;
 	u32 hevc_rc_270c;
 	u32 hevc_rc_9604;

@@ -3247,6 +3247,69 @@ static void ave_empty_last_buf_metadata_reset(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fresh->flags, (u32)V4L2_BUF_FLAG_LAST);
 }
 
+/* Decoders hold back pictures unless the SPS bounds the reordering (E.2.1). */
+static void ave_h264_vui_restriction(struct kunit *test)
+{
+	static const struct ave_fw_layout * const layouts[] = {
+		&ave_layout_26a428,
+		&ave_layout_26b123,
+	};
+	static const u32 vui_off[] = { 0x37d8, 0x3ad0 };
+	static const u32 poc_off[] = { 0x37cd, 0x3ab1 };
+
+	for (unsigned int i = 0; i < 2 * ARRAY_SIZE(layouts); i++) {
+		const struct ave_fw_layout *fw = layouts[i / 2];
+		bool bframes = i & 1;
+		struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+		struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+		struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+		size_t len = fw->bytes[0][AVE_IMAGE_START];
+		u8 *cmd = kunit_kzalloc(test, len, GFP_KERNEL);
+
+		KUNIT_ASSERT_NOT_NULL(test, ave);
+		KUNIT_ASSERT_NOT_NULL(test, ctx);
+		KUNIT_ASSERT_NOT_NULL(test, sess);
+		KUNIT_ASSERT_NOT_NULL(test, cmd);
+
+		ave->layout = fw;
+		ctx->ave = ave;
+		ctx->sess = sess;
+		ave_test_session(sess, AVE_CODEC_H264, 1920, 1080, true);
+		sess->p.bframes = bframes;
+		sess->p.refs = bframes ? 5 : 2;
+		sess->p.vui_color = false;
+		KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+		for (unsigned int j = 0; j < ARRAY_SIZE(vui_off); j++) {
+			const u8 *vui = cmd + vui_off[j];
+
+			KUNIT_EXPECT_EQ(test, cmd[poc_off[j]], bframes ? 0 : 2);
+			KUNIT_EXPECT_EQ(test, vui[0x00], 1);
+			KUNIT_EXPECT_EQ(test, vui[0x03], 0);
+			KUNIT_EXPECT_EQ(test, vui[0x20], 1);
+			KUNIT_EXPECT_EQ(test, vui[0x26], bframes ? 2 : 0);
+			KUNIT_EXPECT_EQ(test, vui[0x27], bframes ? 4 : 1);
+		}
+
+		sess->p.vui_color = true;
+		sess->p.vui_full_range = 1;
+		sess->p.vui_primaries = 1;
+		sess->p.vui_transfer = 13;
+		sess->p.vui_matrix = 6;
+		KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+		for (unsigned int j = 0; j < ARRAY_SIZE(vui_off); j++) {
+			const u8 *vui = cmd + vui_off[j];
+
+			KUNIT_EXPECT_EQ(test, vui[0x03], 1);
+			KUNIT_EXPECT_EQ(test, get_unaligned_le32(vui + 0x04), 5U);
+			KUNIT_EXPECT_EQ(test, vui[0x08], 1);
+			KUNIT_EXPECT_EQ(test, vui[0x09], 1);
+			KUNIT_EXPECT_EQ(test, get_unaligned_le16(vui + 0x0a), 1);
+			KUNIT_EXPECT_EQ(test, get_unaligned_le16(vui + 0x0c), 13);
+			KUNIT_EXPECT_EQ(test, get_unaligned_le16(vui + 0x0e), 6);
+		}
+	}
+}
+
 static void ave_hevc_vui_colorimetry(struct kunit *test)
 {
 	static const struct ave_fw_layout * const layouts[] = {
@@ -3487,8 +3550,6 @@ static void ave_6070_h264_vui_colorimetry(struct kunit *test)
 	{
 		static const struct ave_fw_layout * const other[] = {
 			&ave_layout_9003_78_0,
-			&ave_layout_26a428,
-			&ave_layout_26b123,
 		};
 
 		for (unsigned int i = 0; i < ARRAY_SIZE(other); i++) {
@@ -3688,6 +3749,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_t6041_text_boot_word),
 	KUNIT_CASE(ave_9003_byte_equality), KUNIT_CASE(ave_9003_hevc_main10),
 	KUNIT_CASE(ave_26a428_hevc_main10), KUNIT_CASE(ave_6070_hevc_main10),
+	KUNIT_CASE(ave_h264_vui_restriction),
 	KUNIT_CASE(ave_hevc_vui_colorimetry),
 	KUNIT_CASE(ave_6070_h264_vui_colorimetry),
 	KUNIT_CASE(ave_9003_speed),	    KUNIT_CASE(ave_cq_table),

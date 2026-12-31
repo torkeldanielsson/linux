@@ -86,6 +86,48 @@ static void t6050_avc_metadata(u32 width, u32 height, size_t luma)
 	ave_sess_free_bufs(&dev, &session);
 }
 
+/* What decoders need to know: reorder depth and colour. */
+static void stream_headers(void)
+{
+	static const struct ave_fw_layout *const layouts[] = {
+		&ave_layout_26a428, &ave_layout_26b123, &ave_layout_t6050_26b123,
+	};
+
+	for (unsigned int i = 0; i < 4 * ARRAY_SIZE(layouts); i++) {
+		struct ave_dev dev = { .variant = &test_variant,
+				       .layout = layouts[i / 4] };
+		bool bframes = i & 1, color = i & 2;
+		struct ave_session session = {};
+		struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+
+		params(&session.p, AVE_CODEC_H264, 1920, 1080);
+		session.p.bframes = bframes;
+		session.p.refs = bframes ? 5 : 2;
+		session.p.vui_color = color;
+		session.p.vui_full_range = 1;
+		session.p.vui_primaries = 1;
+		session.p.vui_transfer = 13;
+		session.p.vui_matrix = 6;
+		start(&ctx);
+		/* The SPS and the firmware's copy of it */
+		for (unsigned int copy = 0; copy < 2; copy++) {
+			const u8 *vui = wire + (copy ? 0x3ad0 : 0x37d8);
+
+			assert(wire[copy ? 0x3ab1 : 0x37cd] == (bframes ? 0 : 2));
+			assert(vui[0x00] == 1 && vui[0x03] == color);
+			assert(get_unaligned_le32(vui + 0x04) == 5);
+			assert(vui[0x08] == color && vui[0x09] == 1);
+			assert(get_unaligned_le16(vui + 0x0a) == (color ? 1 : 2));
+			assert(get_unaligned_le16(vui + 0x0c) == (color ? 13 : 2));
+			assert(get_unaligned_le16(vui + 0x0e) == (color ? 6 : 2));
+			assert(vui[0x20] == 1 && vui[0x21] == 1);
+			assert(vui[0x26] == (bframes ? 2 : 0));
+			assert(vui[0x27] == (bframes ? 4 : 1));
+		}
+		ave_sess_free_bufs(&dev, &session);
+	}
+}
+
 static void facts(void)
 {
 	struct ave_dev dev = { .variant = &test_variant,
@@ -552,6 +594,7 @@ int main(int argc, char **argv)
 	t6050_avc_metadata(1152, 640, 65536);
 	t6050_avc_metadata(1920, 1080, 131072);
 	t6050_avc_metadata(1152, 2048, 262144);
+	stream_headers();
 	facts();
 #else
 	(void)test_regs;
