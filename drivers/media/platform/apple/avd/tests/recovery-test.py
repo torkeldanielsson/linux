@@ -26,6 +26,7 @@ PRELUDE = r'''
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
 #define AVD_SETTLE_TIME 100
+#define BIT(n) (1U << (n))
 #define IRQ_HANDLED 1
 #define AVD_QUIRK_NO_RECOVERY_RESET (1U << 5)
 #define msecs_to_jiffies(x) (x)
@@ -41,17 +42,20 @@ PRELUDE = r'''
 #define mutex_unlock(l) ((void)(l))
 #define dev_warn(d,...) ((void)(d))
 #define dev_err(d,...) ((void)(d))
+#define dev_dbg(d,...) ((void)(d))
 #define list_for_each_entry(c,h,n) for((void)(h),(c)=NULL;(c);(c)=NULL)
 typedef int irqreturn_t;
+typedef unsigned int u32;
 struct avd_dev;
 struct avd_ctx { bool session_started; };
-struct avd_frame { int state,status; bool scheduler_held,hw_failed; };
+struct avd_frame { int state,status; bool scheduler_held,hw_failed; unsigned long deadline; };
 struct avd_variant { unsigned int quirks; };
 struct avd_backend_ops {
  void (*shutdown)(struct avd_dev *);
  int (*resume)(struct avd_dev *);
  int (*suspend)(struct avd_dev *);
  irqreturn_t (*irq)(struct avd_dev *);
+ bool (*stop)(struct avd_dev *,u32 *);
 };
 struct queue {
  bool (*idle)(struct avd_dev *);
@@ -98,8 +102,29 @@ static void usleep_range(unsigned int lo,unsigned int hi) {
 }
 /* Each picture that isn't stuck takes 8 ms. */
 static irqreturn_t finish_one(struct avd_dev *avd) {
- for(unsigned int i=1;finish&&!(settle_wait%8)&&i<AVD_MAX_FRAMES;i++)
+ for(unsigned int i=1;finish&&settle_wait&&!(settle_wait%8)&&i<AVD_MAX_FRAMES;i++)
   if(avd->frames[i].state==AVD_FRAME_SUBMITTED){avd->frames[i].state=AVD_FRAME_DONE;finish--;break;}
+ return IRQ_HANDLED;
+}
+/*
+ * Firmware with a stop answers from the second request on. The pictures in
+ * vp_left are in the decoder for that many more polls, ~0U for good.
+ */
+static unsigned int vp_left[AVD_MAX_FRAMES],stops,answer_from;
+static bool stop_engines(struct avd_dev *avd,u32 *busy) {
+ assert(avd==&d&&avd->pm.hw_on);
+ if(++stops<answer_from)return false;
+ *busy=0;
+ for(unsigned int i=0;i<AVD_MAX_FRAMES;i++) {
+  if(vp_left[i]&&vp_left[i]!=~0U)vp_left[i]--;
+  if(vp_left[i])*busy|=BIT(i);
+ }
+ return true;
+}
+/* A good picture's completion is there as soon as the decoder is done with it. */
+static irqreturn_t finish_stopped(struct avd_dev *avd) {
+ for(unsigned int i=1;i<AVD_MAX_FRAMES;i++)
+  if(finish&BIT(i)&&!vp_left[i]&&avd->frames[i].state==AVD_FRAME_SUBMITTED)avd->frames[i].state=AVD_FRAME_DONE;
  return IRQ_HANDLED;
 }
 static void msleep(unsigned int ms) { assert(ms==20);jiffies+=ms; }
@@ -126,6 +151,7 @@ static void avd_pm_perf_suspend(struct avd_dev *avd) {
 
 MAIN = r'''
 static const struct avd_backend_ops backend={.shutdown=shutdown_backend,.irq=finish_one};
+static const struct avd_backend_ops stop_backend={.shutdown=shutdown_backend,.irq=finish_stopped,.stop=stop_engines};
 static const struct avd_variant no_recovery_reset = { .quirks = AVD_QUIRK_NO_RECOVERY_RESET };
 static const struct queue queue={.idle=idle,.resubmit=resubmit};
 static int domain_token,empty_token;
@@ -134,7 +160,8 @@ static void init(void) {
  .pm={.dart_active=true,.irq_enabled=true,.hw_on=true,.irq=1,.queue=&queue}};
  attached=d.domain;reset_error=boot_error=attach_error=0;
  resets=boots=attaches=detaches=shutdowns=resubmits=drains=irq_opens=irq_closes=perf_suspends=step=0;
- finish=settle_wait=0;
+ finish=settle_wait=stops=0;answer_from=2;
+ for(int i=0;i<AVD_MAX_FRAMES;i++)vp_left[i]=0;
 }
 static int refuse_suspend(struct avd_dev *avd)
 {
@@ -179,7 +206,49 @@ static void test_suspend_irq_gate(void)
 	assert(!irq_opens && !irq_closes && !d.pm.irq_gen && shutdowns == 1);
 }
 
+/* The decoder tells which pictures it isn't done with. */
+static void test_stop(void)
+{
+ /* Picture 0 failed, 1 and 2 are good, 3 never started. */
+ init();d.backend=&stop_backend;
+ for(unsigned int i=0;i<4;i++) {
+  d.frames[i].state=AVD_FRAME_SUBMITTED;
+  d.frames[i].deadline=jiffies+2000;
+ }
+ d.frames[0].deadline=jiffies+100;
+ d.frames[0].hw_failed=true;
+ vp_left[0]=5;vp_left[1]=12;vp_left[2]=3;finish=BIT(1)|BIT(2);
+ avd_reset_queue(&d,-ETIMEDOUT);
+ assert(resets==1&&settle_wait==12);
+ assert(d.frames[0].status&&!d.frames[1].status&&!d.frames[2].status&&d.frames[3].status);
+
+ /* The failed one's VP never gets there: until its deadline. */
+ init();d.backend=&stop_backend;
+ d.frames[0].state=d.frames[1].state=AVD_FRAME_SUBMITTED;
+ d.frames[0].deadline=jiffies+100;d.frames[1].deadline=jiffies+2000;
+ vp_left[0]=~0U;vp_left[1]=30;finish=BIT(1);
+ avd_reset_queue(&d,-ETIMEDOUT);
+ assert(resets==1&&settle_wait==100&&!d.frames[1].status);
+
+ /* One hangs beside a slow one: wait for the slow one, however long it takes. */
+ init();d.backend=&stop_backend;
+ d.frames[0].state=d.frames[1].state=AVD_FRAME_SUBMITTED;
+ d.frames[0].deadline=jiffies;d.frames[1].deadline=jiffies+2000;
+ vp_left[0]=~0U;vp_left[1]=300;finish=BIT(1);
+ avd_reset_queue(&d,-ETIMEDOUT);
+ assert(resets==1&&settle_wait==300&&!d.frames[1].status);
+
+ /* Firmware that crashed doesn't answer: like one without a stop. */
+ init();d.backend=&stop_backend;answer_from=~0U;
+ d.frames[0].state=AVD_FRAME_SUBMITTED;d.frames[0].deadline=jiffies;
+ vp_left[0]=~0U;
+ avd_reset_queue(&d,-ETIMEDOUT);
+ assert(resets==1&&settle_wait==100);
+ puts("PASS: a reset waits for just the pictures that the decoder still has");
+}
+
 int main(void) {
+ test_stop();
  test_suspend_irq_gate();
  init();assert(!avd_pm_recover(&d));assert(resets==1&&boots==1&&attaches==1&&detaches==1&&perf_suspends==1);
  assert(!d.pm.dma_parked&&!d.pm.irq_enabled&&attached==d.domain);
@@ -243,9 +312,9 @@ def main():
         for n in ['avd-pm.c', 'avd-queue.c']))
     code = out / 'recovery.c'
     code.write_text(PRELUDE + ''.join(function(pm, n) for n in [
-        'avd_pm_enable_irq', 'avd_pm_disable_irq', 'avd_pm_irq', 'avd_pm_park', 'avd_pm_recover',
+        'avd_pm_enable_irq', 'avd_pm_disable_irq', 'avd_pm_irq', 'avd_pm_stop', 'avd_pm_park', 'avd_pm_recover',
         'avd_pm_power_on', 'avd_pm_power_off']) +
-        ''.join(function(queue, n) for n in ['avd_submitted', 'avd_settle', 'avd_reset_queue']) + MAIN)
+        ''.join(function(queue, n) for n in ['avd_submitted', 'avd_busy_in_time', 'avd_settle', 'avd_reset_queue']) + MAIN)
     exe = out / 'recovery-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra',
                     '-Werror', '-fsanitize=address,undefined', '-g', str(code),

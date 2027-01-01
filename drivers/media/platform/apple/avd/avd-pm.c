@@ -74,6 +74,18 @@ irqreturn_t avd_pm_irq(struct avd_dev *avd, unsigned int gen)
 	return ret;
 }
 
+/* Like avd_pm_irq(), for the backend's stop(). Caller holds queue_mutex. */
+bool avd_pm_stop(struct avd_dev *avd, u32 *busy)
+{
+	bool told = false;
+
+	mutex_lock(&avd->pm.hw_lock);
+	if (avd->pm.hw_on && avd->backend->stop)
+		told = avd->backend->stop(avd, busy);
+	mutex_unlock(&avd->pm.hw_lock);
+	return told;
+}
+
 struct avd_dma_release {
 	struct avd_deferred_unmap unmap;
 	void *cpu;
@@ -645,7 +657,11 @@ int avd_pm_park(struct avd_dev *avd)
 			goto out_perf;
 		}
 		avd->pm.dma_parked = true;
-		/* Outstanding transfers drain into faults before any reset/free. */
+		/*
+		 * Outstanding transfers drain into faults before any reset/free.
+		 * Keep this also when the decoder is idle: a T6050 froze without
+		 * it when an engine still ran against expectation.
+		 */
 		usleep_range(5000, 6000);
 	}
 out_perf:

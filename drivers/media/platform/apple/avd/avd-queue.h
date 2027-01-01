@@ -15,6 +15,11 @@ struct avd_decoded_buffer;
 #define AVD_MAX_FRAMES		16	/* SPEC 4.1: 16 frame-param slots */
 /* Distinct reference pictures of one frame: the H.264 and HEVC DPB size. */
 #define AVD_MAX_REFS		16
+/*
+ * For frames that failed or hang, and for a decoder that doesn't tell when it
+ * is done: the largest pictures take 90 ms, so after this it has stopped.
+ */
+#define AVD_SETTLE_TIME		msecs_to_jiffies(100)
 
 enum avd_frame_state {
 	AVD_FRAME_FREE = 0,	/* SPEC: slot state 0 */
@@ -99,6 +104,12 @@ struct avd_backend_ops {
 	int  (*submit)(struct avd_dev *avd, struct avd_frame *f);
 	void (*abort)(struct avd_ctx *ctx);		/* apple: cmd 5 */
 	irqreturn_t (*irq)(struct avd_dev *avd);	/* calls avd_frame_complete() */
+	/*
+	 * Before a reset: start no frame any more, and set a bit in @busy for
+	 * each slot that the decoder isn't done with. False if it can't tell.
+	 * The finished ones have to be fetched with irq() after that.
+	 */
+	bool (*stop)(struct avd_dev *avd, u32 *busy);
 	int  (*suspend)(struct avd_dev *avd);
 	int  (*resume)(struct avd_dev *avd);
 	int  (*set_property)(struct avd_ctx *ctx, u32 property, u32 value);

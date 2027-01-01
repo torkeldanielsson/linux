@@ -22,8 +22,6 @@
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW msecs_to_jiffies(60000)
 #define AVD_RETRY_DELAY msecs_to_jiffies(1)
-/* The largest pictures take 90 ms: one that takes longer than this isn't worked on. */
-#define AVD_SETTLE_TIME msecs_to_jiffies(100)
 #define AVD_PROGRAM_SIZE SZ_2M
 
 /* PM test fixtures use backends without a transport. */
@@ -333,25 +331,60 @@ static unsigned int avd_submitted(struct avd_dev *avd)
 	return n;
 }
 
+/* Whether the decoder still has a frame that isn't overdue. */
+static bool avd_busy_in_time(struct avd_dev *avd, u32 busy)
+{
+	unsigned long flags;
+	unsigned int i;
+	bool in_time = false;
+
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	for (i = 0; i < AVD_MAX_FRAMES; i++) {
+		struct avd_frame *f = &avd->frames[i];
+
+		if (busy & BIT(i) && f->state == AVD_FRAME_SUBMITTED &&
+		    time_before(jiffies, f->deadline)) {
+			in_time = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	return in_time;
+}
+
 /*
  * One picture can hang while the decoder still works on others. Taking its
  * memory away and resetting it then can stop the whole machine at the next
- * access to its DART. Wait until the others are finished, or until nothing has
- * finished for AVD_SETTLE_TIME. Caller holds queue_mutex, so no new ones come.
+ * access to its DART. Wait until the decoder is done with all of them.
+ *
+ * It never is with one that hangs: that one gets until its deadline, and
+ * AVD_SETTLE_TIME at least. If the decoder can't tell, wait until nothing has
+ * finished for that long. Caller holds queue_mutex, so no new ones come.
  */
 static void avd_settle(struct avd_dev *avd)
 {
 	unsigned int left = avd_submitted(avd), now_left;
-	unsigned long end = jiffies + AVD_SETTLE_TIME;
+	unsigned long start = jiffies, end = start + AVD_SETTLE_TIME;
+	u32 busy = 0;
+	bool told;
 
-	while (left && time_before(jiffies, end)) {
-		usleep_range(500, 1000);
+	if (!left)
+		return;
+	for (;;) {
+		told = avd_pm_stop(avd, &busy);
 		avd_pm_irq(avd, READ_ONCE(avd->pm.irq_gen));
 		now_left = avd_submitted(avd);
-		if (now_left != left)
+		if (now_left != left && !told)
 			end = jiffies + AVD_SETTLE_TIME;
 		left = now_left;
+		if (told ? !busy : !left)
+			break;
+		if (!time_before(jiffies, end) && !(told && avd_busy_in_time(avd, busy)))
+			break;
+		usleep_range(500, 1000);
 	}
+	dev_dbg(avd->dev, "waited %u ms for the decoder: %u frames unfinished, busy slots %#x%s\n",
+		jiffies_to_msecs(jiffies - start), left, busy, told ? "" : " (not known)");
 }
 
 /* A reset invalidates every firmware-owned slot, including other clients. */

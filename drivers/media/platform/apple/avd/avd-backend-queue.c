@@ -35,10 +35,15 @@
 #define AVDQ_FEAT_MULTI_KICK	BIT(1)
 #define AVDQ_FEAT_VP_DONE	BIT(2)
 #define AVDQ_FEAT_MULTI_VP	BIT(3)
+#define AVDQ_FEAT_STOP		BIT(4)
 #define AVDQ_POOL_OFFSET	0x7f80
 #define AVDQ_POOL_MAGIC		0x41564d32 /* AVM2 */
 #define AVDQ_POOL_VERSION	1
 #define AVDQ_MAX_VPS		12
+/* Stop record: the host's request, the firmware's answer, the slots not done yet. */
+#define AVDQ_STOP_REQUEST	0x7fa0
+#define AVDQ_STOP_STOPPED	0x7fa4
+#define AVDQ_STOP_BUSY		0x7fa8
 #define AVDQ_FLAG_VP_DONE	BIT(1)
 #define AVDQ_VP_NOTIFY		0x54540000
 #define AVDQ_FLAG_SRAM		BIT(0)
@@ -77,6 +82,7 @@ struct avd_qfw {
 	u32 next_vp[4];		/* per-codec rotation; queue_mutex owns submission */
 	bool multi_vp;
 	bool vp_done;
+	bool stop;		/* after a stop it tells which slots aren't done */
 	bool usable;		/* last boot found a matching ABI 2 image */
 	bool failed;		/* fatal error seen; hold off until reset */
 };
@@ -213,6 +219,7 @@ static bool avd_qfw_check(struct avd_dev *avd)
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	q->usable = false;
 	q->vp_done = false;
+	q->stop = false;
 	q->multi_vp = false;
 	for (i = 0; i < 4; i++) {
 		q->vp_pool[i] = 0;
@@ -247,6 +254,10 @@ static bool avd_qfw_check(struct avd_dev *avd)
 		return false;
 	}
 	q->vp_done = info[11] & AVDQ_FEAT_VP_DONE;
+	q->stop = info[11] & AVDQ_FEAT_STOP;
+	if (!q->stop)
+		dev_info_once(avd->dev, "firmware doesn't tell when the decoder is idle: a reset waits %u ms longer\n",
+			      jiffies_to_msecs(AVD_SETTLE_TIME));
 	q->ring_off = info[12];
 	q->ring_words = info[13];
 	q->fifo_slots = min_t(u32, info[10], avd->variant->fifo_slots ?: 1);
@@ -295,10 +306,24 @@ static unsigned int avd_qfw_max_inflight(struct avd_dev *avd)
 }
 
 /*
- * ABI: any fatal word or I/O status needs a whole-queue reset. @culprit is the
- * frame the decoder failed on, or NULL if the firmware doesn't tell.
+ * A failed frame never completes. Its VP may work on for a while, but never
+ * tells when it is done: don't wait for the full deadline.
+ * Caller holds queue_lock.
  */
-static void avd_qfw_fail_all(struct avd_dev *avd, const struct avd_frame *culprit)
+static void avd_qfw_limit(struct avd_frame *f)
+{
+	unsigned long end = jiffies + AVD_SETTLE_TIME;
+
+	if (time_before(end, f->deadline))
+		f->deadline = end;
+}
+
+/*
+ * ABI: any fatal word or I/O status needs a whole-queue reset. @culprit is the
+ * frame the decoder failed on, or NULL if the firmware doesn't tell. The
+ * decoder may still work on the others, so they keep their deadlines.
+ */
+static void avd_qfw_fail_all(struct avd_dev *avd, struct avd_frame *culprit)
 {
 	unsigned long flags;
 	unsigned int i;
@@ -308,11 +333,30 @@ static void avd_qfw_fail_all(struct avd_dev *avd, const struct avd_frame *culpri
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		struct avd_frame *f = &avd->frames[i];
 
-		if (f->state == AVD_FRAME_SUBMITTED && (!culprit || f == culprit))
+		if (f->state == AVD_FRAME_SUBMITTED && (!culprit || f == culprit)) {
 			f->reset_due = true;
+			avd_qfw_limit(f);
+		}
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+}
+
+static bool avd_qfw_stop(struct avd_dev *avd, u32 *busy)
+{
+	struct avd_qfw *q = avd->qfw;
+	unsigned long flags;
+
+	if (!q->stop)
+		return false;
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	q->failed = true;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	writel(1, q->sram + AVDQ_STOP_REQUEST);
+	if (!readl(q->sram + AVDQ_STOP_STOPPED))
+		return false;
+	*busy = readl(q->sram + AVDQ_STOP_BUSY);
+	return true;
 }
 
 static int avd_qfw_stream(struct avd_dev *avd, const u32 *words, u32 count)
@@ -485,7 +529,8 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 		unsigned int idx;
 		bool match;
 
-		if (failed)
+		/* Firmware with a stop goes on to tell which frames came out good. */
+		if (failed && !q->stop)
 			continue;
 
 		if ((word & AVDQ_NOTIFY_MASK) == AVDQ_VP_NOTIFY && q->vp_done) {
@@ -507,6 +552,8 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 			continue;
 		}
 		if ((word & AVDQ_NOTIFY_MASK) != AVDQ_NOTIFY) {
+			if (failed)
+				continue;
 			dev_err_ratelimited(avd->dev,
 					    "queue: firmware reported %#x, resetting\n", word);
 			avd_qfw_fail_all(avd, NULL);
@@ -526,7 +573,7 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 			continue;
 		}
 		spin_lock_irqsave(&avd->queue_lock, flags);
-		if (q->failed) {
+		if (q->failed && !q->stop) {
 			failed = true;
 			spin_unlock_irqrestore(&avd->queue_lock, flags);
 			continue;
@@ -534,12 +581,17 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 		match = f->state == AVD_FRAME_SUBMITTED && ctag == f->tag;
 		if (match && status <= 1)
 			writel(0, d + D_STATE);
+		/* A second VP reported an error: blame only the first. */
+		if (match && q->failed && status == AVDQ_STATUS_DECODE)
+			avd_qfw_limit(f);
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
 		if (!match) {
 			dev_warn_ratelimited(avd->dev, "queue: stale completion %#x (state %u tag %#x)\n",
 					     word, state, ctag);
 			continue;
 		}
+		if (status > 1 && failed)
+			continue;
 		if (status > 1) {
 			/*
 			 * An I/O error is not proof of quiescence, even for one
@@ -563,6 +615,7 @@ const struct avd_backend_ops avd_qfw_backend = {
 	.max_inflight = avd_qfw_max_inflight,
 	.submit = avd_qfw_submit,
 	.irq = avd_qfw_irq,
+	.stop = avd_qfw_stop,
 	.suspend = avd_pm_backend_suspend,
 	.resume = avd_pm_backend_resume,
 };
@@ -789,7 +842,8 @@ static void avd_qfw_kunit_fatal_irq_stops_completions(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, avd->frames[1].state, AVD_FRAME_SUBMITTED);
 	KUNIT_EXPECT_TRUE(test, avd->frames[0].reset_due);
 	KUNIT_EXPECT_TRUE(test, avd->frames[1].reset_due);
-	KUNIT_EXPECT_EQ(test, avd->frames[0].deadline, future);
+	KUNIT_EXPECT_TRUE(test, time_before_eq(avd->frames[0].deadline,
+					       jiffies + AVD_SETTLE_TIME));
 	KUNIT_EXPECT_EQ(test, readl(d1 + D_STATE), AVDQ_STATE_COMPLETE);
 
 	/* A follow-up IRQ before firmware reset must also refuse completions. */
@@ -828,6 +882,8 @@ static void avd_qfw_kunit_fatal_irq_stops_completions(struct kunit *test)
 	avd_qfw_prepare_boot(avd);
 	avd->frames[0].reset_due = false;
 	avd->frames[1].reset_due = false;
+	avd->frames[0].deadline = future;
+	avd->frames[1].deadline = future;
 	writel(AVDQ_STATE_COMPLETE, d1 + D_STATE);
 	writel(AVDQ_STATUS_DECODE, d1 + D_STATUS);
 	writel(0x21, d1 + D_CTAG);
@@ -840,6 +896,8 @@ static void avd_qfw_kunit_fatal_irq_stops_completions(struct kunit *test)
 	KUNIT_EXPECT_FALSE(test, avd->frames[0].reset_due);
 	KUNIT_EXPECT_TRUE(test, avd->frames[1].reset_due);
 	KUNIT_EXPECT_EQ(test, avd->frames[0].deadline, future);
+	KUNIT_EXPECT_TRUE(test, time_before_eq(avd->frames[1].deadline,
+					       jiffies + AVD_SETTLE_TIME));
 
 	/* Stale completion with mismatched tag must not clear D_STATE. */
 	avd_qfw_prepare_boot(avd);
@@ -862,6 +920,69 @@ static void avd_qfw_kunit_fatal_irq_stops_completions(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(d0 + D_STATE), 0U);
 	KUNIT_EXPECT_EQ(test, avd->frames[0].state, AVD_FRAME_DONE);
 	KUNIT_EXPECT_EQ(test, avd->frames[0].status, 0);
+	avd_qfw_kunit_cur_mbox = NULL;
+}
+
+/* After an error, firmware with a stop goes on to complete the pictures that come out good. */
+static void avd_qfw_kunit_stop(struct kunit *test)
+{
+	static const u32 statuses[] = { AVDQ_STATUS_DECODE, 0, AVDQ_STATUS_DECODE, 2 };
+	struct avd_dev *avd = avd_qfw_kunit_alloc(test);
+	unsigned long future = jiffies + msecs_to_jiffies(5000);
+	struct avd_qfw_kunit_mbox mb = {};
+	struct avd_qfw *q = avd->qfw;
+	u32 busy = 0;
+	int stop, i;
+
+	avd_qfw_kunit_cur_mbox = &mb;
+	kunit_activate_static_stub(test, avd_qfw_pop, avd_qfw_kunit_pop);
+	for (stop = 0; stop < 2; stop++) {
+		avd_qfw_prepare_boot(avd);
+		q->stop = stop;
+		for (i = 0; i < ARRAY_SIZE(statuses); i++) {
+			struct avd_frame *f = &avd->frames[i];
+
+			f->state = AVD_FRAME_SUBMITTED;
+			f->tag = 0x10 * (i + 1) + i;
+			f->deadline = future;
+			f->reset_due = false;
+			writel(AVDQ_STATE_COMPLETE, avd_qfw_desc(q, i) + D_STATE);
+			writel(statuses[i], avd_qfw_desc(q, i) + D_STATUS);
+			writel(f->tag, avd_qfw_desc(q, i) + D_CTAG);
+			mb.words[i] = AVDQ_NOTIFY | f->tag;
+		}
+		mb.read = 0;
+		mb.count = ARRAY_SIZE(statuses);
+		KUNIT_EXPECT_EQ(test, avd_qfw_irq(avd), IRQ_HANDLED);
+		KUNIT_EXPECT_TRUE(test, q->failed);
+		KUNIT_EXPECT_EQ(test, avd->frames[1].state,
+				stop ? AVD_FRAME_DONE : AVD_FRAME_SUBMITTED);
+		/* Only the first error is to blame. The other failed VP has as long to finish. */
+		for (i = 0; i < ARRAY_SIZE(statuses); i++)
+			KUNIT_EXPECT_EQ(test, avd->frames[i].reset_due, i == 0);
+		KUNIT_EXPECT_TRUE(test, time_before(avd->frames[0].deadline, future));
+		KUNIT_EXPECT_EQ(test, time_before(avd->frames[2].deadline, future), stop);
+		KUNIT_EXPECT_EQ(test, avd->frames[3].deadline, future);
+	}
+
+	/* Without the feature the words mean nothing, and nothing is written there. */
+	avd_qfw_prepare_boot(avd);
+	q->stop = false;
+	writel(1, q->sram + AVDQ_STOP_STOPPED);
+	KUNIT_EXPECT_FALSE(test, avd_qfw_stop(avd, &busy));
+	KUNIT_EXPECT_EQ(test, readl(q->sram + AVDQ_STOP_REQUEST), 0U);
+	KUNIT_EXPECT_FALSE(test, q->failed);
+
+	/* With it, they count from the firmware's answer on. */
+	q->stop = true;
+	writel(0, q->sram + AVDQ_STOP_STOPPED);
+	writel(0x5, q->sram + AVDQ_STOP_BUSY);
+	KUNIT_EXPECT_FALSE(test, avd_qfw_stop(avd, &busy));
+	KUNIT_EXPECT_EQ(test, readl(q->sram + AVDQ_STOP_REQUEST), 1U);
+	KUNIT_EXPECT_TRUE(test, q->failed);
+	writel(1, q->sram + AVDQ_STOP_STOPPED);
+	KUNIT_EXPECT_TRUE(test, avd_qfw_stop(avd, &busy));
+	KUNIT_EXPECT_EQ(test, busy, 0x5U);
 	avd_qfw_kunit_cur_mbox = NULL;
 }
 
@@ -937,6 +1058,7 @@ static void avd_qfw_kunit_stream_error_latches_and_bounds(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, avd_qfw_submit(avd, f0), 0);
 	KUNIT_EXPECT_TRUE(test, q->failed);
 	KUNIT_EXPECT_TRUE(test, f0->reset_due);
+	KUNIT_EXPECT_TRUE(test, time_before_eq(f0->deadline, jiffies + AVD_SETTLE_TIME));
 
 	/* Second frame must immediately fail with -EBUSY without ringing doorbell. */
 	writel(0, avd->mbox + AVD_REG_MBOX0_SEND);
@@ -978,6 +1100,7 @@ static void avd_qfw_kunit_probe_sram_offset_overflow(struct kunit *test)
 
 static struct kunit_case avd_qfw_kunit_cases[] = {
 	KUNIT_CASE(avd_qfw_kunit_fatal_irq_stops_completions),
+	KUNIT_CASE(avd_qfw_kunit_stop),
 	KUNIT_CASE(avd_qfw_kunit_stream_error_latches_and_bounds),
 	KUNIT_CASE(avd_qfw_kunit_probe_sram_offset_overflow),
 	{}

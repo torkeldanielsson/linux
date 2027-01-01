@@ -1333,6 +1333,62 @@ static void avd_settle_before_reset(struct kunit *test)
 	cancel_delayed_work_sync(&avd->queue_work);
 }
 
+static unsigned int avd_test_stop_polls;
+static u32 avd_test_stop_stuck;
+
+/* The decoder is done with picture 1 at the tenth look. */
+static bool avd_test_stop(struct avd_dev *avd, u32 *busy)
+{
+	*busy = avd_test_stop_stuck | (++avd_test_stop_polls < 10 ? BIT(1) : 0);
+	return true;
+}
+
+/* A decoder that tells what it still works on: nothing else is waited for. */
+static void avd_settle_until_idle(struct kunit *test)
+{
+	static const struct avd_backend_ops backend = {
+		.name = "test",
+		.irq = avd_test_settle_irq,
+		.stop = avd_test_stop,
+	};
+	struct avd_dev *avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	ktime_t start;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	avd->dev = kunit_device_register(test, "avd-settle-idle");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	avd_pm_init(avd, &backend, NULL);
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+	avd->pm.hw_on = true;
+	avd_test_settle_finish = 0;
+
+	mutex_lock(&avd->queue_mutex);
+	for (i = 0; i < 3; i++) {
+		avd->frames[i].tag = 0x10 * (i + 1) + i;
+		avd->frames[i].state = AVD_FRAME_SUBMITTED;
+		avd->frames[i].deadline = jiffies + msecs_to_jiffies(5000);
+	}
+	/* Pictures 0 and 2 aren't finished, but the decoder doesn't have them. */
+	avd_test_stop_polls = 0;
+	avd_test_stop_stuck = 0;
+	avd_queue_kunit_settle(avd);
+	KUNIT_EXPECT_EQ(test, avd_test_stop_polls, 10U);
+
+	/* Picture 0 hangs: waited for until it is overdue, but not for less than without a stop. */
+	avd_test_stop_stuck = BIT(0);
+	for (i = 0; i < 2; i++) {
+		start = ktime_get();
+		avd->frames[0].deadline = jiffies + msecs_to_jiffies(i ? 200 : 0);
+		avd_queue_kunit_settle(avd);
+		KUNIT_EXPECT_GE(test, ktime_ms_delta(ktime_get(), start), i ? 190 : 90);
+	}
+	for (i = 0; i < 3; i++)
+		avd->frames[i].state = AVD_FRAME_FREE;
+	mutex_unlock(&avd->queue_mutex);
+	cancel_delayed_work_sync(&avd->queue_work);
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
 	KUNIT_CASE(avd_tag_wrap),
@@ -1352,6 +1408,7 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_cleanup_serializes_retiring_frame),
 	KUNIT_CASE(avd_completion_during_worker),
 	KUNIT_CASE(avd_settle_before_reset),
+	KUNIT_CASE(avd_settle_until_idle),
 	KUNIT_CASE(avd_apple_submit_validates_fp),
 	KUNIT_CASE(avd_apple_complete_reply_skips_null_ctx),
 	KUNIT_CASE(avd_qfw_vp_done_flag_test),

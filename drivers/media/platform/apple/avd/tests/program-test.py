@@ -78,6 +78,9 @@ typedef int irqreturn_t;
 static unsigned long jiffies;
 static unsigned long usecs_to_jiffies(unsigned long t) { return t/1000; }
 static bool time_after(unsigned long a,unsigned long b) { return (long)(b-a)<0; }
+#define time_before(a,b) time_after(b,a)
+#define AVD_SETTLE_TIME 100
+#define jiffies_to_msecs(j) ((unsigned int)(j))
 static void usleep_range(unsigned int a,unsigned int b) { (void)a;(void)b;jiffies++; }
 static u32 readl(void *p) { assert(!((uintptr_t)p&3));return *(u32 *)p; }
 static void writel(u32 v,void *p) { assert(!((uintptr_t)p&3));*(u32 *)p=v; }
@@ -1109,7 +1112,7 @@ static unsigned int reports;
 '''
     code.write_text(PRELUDE + helpers + inst + h264 + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_alloc_bufs') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_drop_bank_slices') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_release_bank') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_pick_bank') + builder + wire + regs + config + report_check +
                     function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_stream') +
-                    function(qfw, 'avd_qfw_fail_all') +
+                    function(qfw, 'avd_qfw_limit') + function(qfw, 'avd_qfw_fail_all') +
                     function(qfw, 'avd_qfw_submit') + function(qfw, 'avd_qfw_irq') + MAIN)
     exe = out / 'program-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra',

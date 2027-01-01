@@ -41,6 +41,7 @@ PRELUDE = r'''
 #define VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF 1
 #define V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF 1
 #define AVD_FRAME_TIMEOUT 2000
+#define AVD_SETTLE_TIME 100
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
@@ -1401,6 +1402,7 @@ def main():
                     function(source, 'avd_queue_drain') +
                     function(source, 'avd_frame_vp_complete') + function(source, 'avd_retire_vp') +
                     WORKER_BOUNDARY + function(source, 'avd_queue_worker') +
+                    function((ROOT / 'avd-backend-queue.c').read_text(), 'avd_qfw_limit') +
                     function((ROOT / 'avd-backend-queue.c').read_text(), 'avd_qfw_fail_all') +
                     function(source, 'avd_queue_ready') + VP_MAIN + MAIN.replace(' puts("PASS: production dispatch', ' check_vp_events();\n puts("PASS: production dispatch'))
     exe = out / 'dispatch-test'

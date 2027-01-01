@@ -112,6 +112,7 @@ int avd_pm_park(struct avd_dev *avd);
 /* After recovery has invalidated every previously firmware-owned slot. */
 void avd_pm_enable_irq(struct avd_dev *avd);
 irqreturn_t avd_pm_irq(struct avd_dev *avd, unsigned int gen);
+bool avd_pm_stop(struct avd_dev *avd, u32 *busy);
 void avd_pm_drain_begin(struct avd_dev *avd);
 void avd_pm_drain_end(struct avd_dev *avd);
 void avd_pm_queue_changed(struct avd_dev *avd);
