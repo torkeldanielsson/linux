@@ -44,6 +44,70 @@ the Start motion lambdas at 0xff98 (full-pel search), 0xffa4 (inter mode
 decision) and 0xffa8 (intra mode decision) are 64, 256 and 64. HEVC keeps its
 timescale.
 
+Per-block control map
+---------------------
+
+A Process command can point the encoder at a map with one record per block:
+16 bytes for each H.264 macroblock, 32 bytes for each 32x32 HEVC coding tree
+block. A record can force blocks intra, force them skipped and set their QP.
+On T6050 26B123 (TEXT CRC ``d33ed3b4``) a u8 at H.264 Process +0x13ae or HEVC
+Process +0x1b56 turns the map on and a u64 at +0x5890 or +0x6038 holds its
+address, aligned to 64 bytes (H.264) or 128 bytes (HEVC). Other builds have not
+been checked and leave ``block_map_on`` unset, which hides the intra refresh
+control. ``ave-writer.c`` describes the records next to the code that fills
+them.
+
+Records are in coding order. Rows advance in groups of four (H.264) or two
+(HEVC). With ``t = columns * group + column + lag * row_in_group``, where the
+lag is 2 for H.264 and 1 for HEVC, records are sorted by ``t`` and then by
+``row_in_group``. The order was measured by marking each block with the bits
+of its record number over a run of pictures and reading the block types back
+from the stream.
+
+Two rules came out of the hardware runs. A forced skip in a key picture hangs
+the encoder. HEVC only fills in unset QPs while the adaptive QP flags in
+Start +0x3734 are zero.
+
+Start +0x3760 is the throughput mode. In HEVC only modes 1 to 3 take a map.
+Mode 5 hangs, whatever the search range. Mode 4 looks right alone, but after a
+picture of another session in mode 3 the stream no longer decodes to what the
+encoder predicted from.
+
+Start +0x3764 selects the motion search range for both codecs. Measured reach:
+
+===== =========== ===========
+Value H.264       HEVC
+===== =========== ===========
+0     192x96      192x96
+1     128x64      128x64
+2     hangs       192x96
+3     hangs       128x64
+4     hangs       320x192
+===== =========== ===========
+
+With the 128x64 range, coding the 64 lines ahead of a refresh sweep intra as
+well keeps damage below from being predicted back into the clean part. Every
+clip tried from 720p to 2160p was then bit-exact again after one full sweep;
+48 lines (H.264) and 32 lines (HEVC) were not enough.
+
+Weighted prediction
+-------------------
+
+HEVC Start +0x9e39 is weighted_pred_flag of the PPS. The firmware finds the
+weights in a pass over the picture that bit 1 of Start +0x31f8 leaves out. The
+two go together: with the flag set and the pass left out, the weights are wrong
+and a picture takes about twice the bits. The stream is valid either way.
+
+QP of a picture
+---------------
+
+In a session with constant QP (Start rate control mode 3), a Process command can
+bring a new QP. On T6050 26B123 (TEXT CRC ``d33ed3b4``) bit 1 of the u32 at
+H.264 Process +0x1330 or HEVC Process +0x1ad8 makes the firmware read a u32 QP
+at +0x133c or +0x1ae4. It applies to that picture and stays until the next
+change. Read back from the slice headers, every picture had the QP of its own
+command.
+
 HEVC reference picture set 0 of the SPS
 ---------------------------------------
 

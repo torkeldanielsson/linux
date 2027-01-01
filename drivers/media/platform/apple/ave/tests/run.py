@@ -63,6 +63,8 @@ def build(src, out, baseline):
             code += m[0] + '\n'
     if (src / 'ave-cmp420.h').exists():
         code += source((src / 'ave-cmp420.h').read_text())
+    if 'struct ave_qps {' in header:
+        code += declaration(header, 'ave_qps')
     for name in ('ave_codec', 'ave_buf', 'ave_fw_state', 'ave_image',
                  'ave_coproc_regs', 'ave_variant', 'ave_params', 'ave_slot', 'ave_session'):
         code += declaration(header, name)
@@ -110,6 +112,8 @@ def build(src, out, baseline):
     else:
         for name in ('ave_buf_req_cmp', 'ave_req', 'ave_sess_alloc'):
             code += function(session, name)
+    if not baseline:
+        code += function(session, 'ave_sess_speed')
     for name in ('ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_free_bufs', 'ave_sess_reply'):
         code += function(session, name)
     if not baseline:

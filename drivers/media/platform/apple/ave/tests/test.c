@@ -251,6 +251,233 @@ static void stopped_memory(void)
 	puts("ok: memory of stopped sessions, taken over zeroed or left alone");
 }
 
+/* Where the encoder looks for the record of the block at @col, @row. */
+static u32 block_record(u32 cols, u32 rows, u32 group, u32 lag, u32 col, u32 row)
+{
+	u32 when = cols * (row / group) + col + lag * (row % group);
+	u32 index = 0;
+
+	for (u32 r = 0; r < rows; r++)
+		for (u32 c = 0; c < cols; c++) {
+			u32 t = cols * (r / group) + c + lag * (r % group);
+
+			index += t < when || (t == when && r % group < row % group);
+		}
+	return index;
+}
+
+static void block_maps(void)
+{
+	static const u32 sizes[][2] = {
+		{ 128, 96 }, { 336, 240 }, { 640, 368 }, { 720, 1280 },
+	};
+
+	for (unsigned int codec = 1; codec <= 2; codec++)
+		for (unsigned int i = 0; i < ARRAY_SIZE(sizes); i++) {
+			bool hevc = codec == AVE_CODEC_HEVC;
+			u32 block = hevc ? 32 : 16, words = hevc ? 8 : 4;
+			struct ave_params p;
+			u32 cols, rows;
+			__le32 *map;
+
+			params(&p, codec, sizes[i][0], sizes[i][1]);
+			cols = DIV_ROUND_UP(p.cw, block);
+			rows = DIV_ROUND_UP(p.ch, block);
+			assert(ave_block_map_size(&p) == cols * rows * words * 4);
+			map = malloc(ave_block_map_size(&p));
+			ave_block_map_fill(&p, map, 2, 3);
+			for (u32 r = 0; r < rows; r++)
+				for (u32 c = 0; c < cols; c++) {
+					const __le32 *rec = map + words *
+						block_record(cols, rows, hevc ? 2 : 4,
+							     hevc ? 1 : 2, c, r);
+
+					if (hevc) {
+						assert(rec[0] == (r == 2 ? 0x1fffff : 0));
+						assert(!rec[1]);
+						assert(rec[2] == U32_MAX && rec[6] == U32_MAX);
+						assert(rec[7] == 0xff);
+					} else {
+						assert(rec[0] == (r == 2 ? 0xfc01 : 0xfc00));
+						assert(!rec[1] && !rec[2] && !rec[3]);
+					}
+				}
+			free(map);
+
+			/* Every sweep covers each row, and never leaves a gap. */
+			for (p.intra_refresh = 1; p.intra_refresh < 200; p.intra_refresh++) {
+				u32 clean = 0;
+
+				for (u32 k = 0; k < p.intra_refresh; k++) {
+					u32 first, end, next;
+
+					ave_refresh_rows(&p, k, &first, &end);
+					next = (k + 1) * rows / p.intra_refresh;
+					assert(first == clean && end <= rows);
+					assert(end == rows || (end - next) * block >= 64);
+					clean = next;
+				}
+				assert(clean == rows);
+			}
+		}
+}
+
+static void intra_refresh_commands(void)
+{
+	struct ave_dev dev = { .variant = &test_variant,
+			       .layout = &ave_layout_t6050_26b123 };
+
+	assert(ave_intra_refresh_supported(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B123)));
+	/* The same commands, but nobody has checked the map there. */
+	assert(!ave_intra_refresh_supported(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B8125)));
+	assert(!ave_intra_refresh_supported(ave_layout_for_crc(AVE_FW_TEXT_CRC_T8142_26B123)));
+	assert(!ave_intra_refresh_supported(&ave_layout_26a428));
+	assert(!ave_intra_refresh_supported(&ave_layout_26b123));
+	assert(!ave_intra_refresh_supported(&ave_layout_9003_78_0));
+	assert(!ave_intra_refresh_supported(&ave_layout_6070_11_1));
+	for (unsigned int codec = 1; codec <= 2; codec++)
+		for (unsigned int on = 0; on < 2; on++) {
+			bool hevc = codec == AVE_CODEC_HEVC;
+			struct ave_session session = {};
+			struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+
+			params(&session.p, codec, 1280, 720);
+			session.p.bframes = false;
+			session.p.reorder_off = true;
+			session.p.intra_refresh = on ? 20 : 0;
+			start(&ctx);
+			assert(get_unaligned_le32(wire + 0x3764) ==
+			       (on ? 1 : hevc ? 4 : 0));
+			assert(wire[hevc ? 0x9df0 : 0x3821] == on);
+			assert(wire[hevc ? 0xbf70 : 0x3b0b] == on);
+			if (hevc)
+				assert(get_unaligned_le32(wire + 0x3734) == (on ? 0 : 0x736));
+			for (unsigned int k = 0; k < 40; k++) {
+				struct ave_slot *s = &session.slot[k % session.p.slots];
+				const __le32 *map = s->block_map.cpu;
+
+				s->busy = false;
+				frame(&ctx, k % session.p.slots, k == 35);
+				assert(wire[hevc ? 0x1b56 : 0x13ae] == on);
+				assert(get_unaligned_le64(wire + (hevc ? 0x6038 : 0x5890)) ==
+				       (on ? s->block_map.dma : 0));
+				if (!on)
+					continue;
+				/* Record 0 is block row 0: the first of a sweep. */
+				assert((map[0] & 1) ==
+				       (k == 1 || k == 21 || k == 36));
+				/* The sweep restarts after a key picture. */
+				assert(session.refresh_pos ==
+				       (k == 35 ? 0 : k > 35 ? k - 35 : k % 20));
+			}
+			ave_sess_free_bufs(&dev, &session);
+		}
+}
+
+static void picture_qps(void)
+{
+	struct ave_dev dev = { .variant = &test_variant,
+			       .layout = &ave_layout_t6050_26b123 };
+
+	assert(ave_picture_qp_supported(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B123)));
+	assert(!ave_picture_qp_supported(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B8125)));
+	assert(!ave_picture_qp_supported(ave_layout_for_crc(AVE_FW_TEXT_CRC_T8142_26B123)));
+	assert(!ave_picture_qp_supported(&ave_layout_26a428));
+	assert(!ave_picture_qp_supported(&ave_layout_26b123));
+	assert(!ave_picture_qp_supported(&ave_layout_9003_78_0));
+	assert(!ave_picture_qp_supported(&ave_layout_6070_11_1));
+	for (unsigned int codec = 1; codec <= 2; codec++)
+		for (unsigned int on = 0; on < (codec == AVE_CODEC_HEVC ? 3 : 2); on++) {
+			bool hevc = codec == AVE_CODEC_HEVC;
+			struct ave_session session = {};
+			struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+
+			params(&session.p, codec, 1280, 720);
+			session.p.one_pass = on == 2;
+			session.p.bframes = false;
+			session.p.reorder_off = true;
+			session.p.rc_mode = 3;
+			session.p.limit_bytes = 0;
+			session.p.gop = 10;
+			session.p.picture_qp = on;
+			start(&ctx);
+			assert(get_unaligned_le32(wire + 0x31f8) ==
+			       (hevc ? (on == 2 ? 0x42 : 0x40) : on ? 2 : 0));
+			/* The pass and weighted prediction only go together. */
+			if (hevc)
+				assert(wire[0x9e39] == (on != 2));
+			for (unsigned int k = 0; k < 40; k++) {
+				/* A forced key picture starts a new GOP. */
+				bool key = k < 14 ? k % 10 == 0 : k % 10 == 4;
+
+				session.slot[k % session.p.slots].busy = false;
+				session.qps.key = k;
+				session.qps.inter = 51 - k;
+				frame(&ctx, k % session.p.slots, k == 14);
+				assert(get_unaligned_le32(wire + (hevc ? 0x1ad8 : 0x1330)) ==
+				       (on ? 2 : 0));
+				assert(get_unaligned_le32(wire + (hevc ? 0x1ae4 : 0x133c)) ==
+				       (on ? (key ? k : 51 - k) : 0));
+			}
+			ave_sess_free_bufs(&dev, &session);
+		}
+	/*
+	 * The driver and the firmware both count the GOP to know the next key
+	 * picture, so they must agree on its length, beyond 2048 as well.
+	 */
+	for (unsigned int codec = 1; codec <= 2; codec++) {
+		struct ave_session session = {};
+		struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+
+		params(&session.p, codec, 640, 360);
+		session.p.bframes = false;
+		session.p.rc_mode = 3;
+		session.p.gop = 5000;
+		session.p.picture_qp = true;
+		start(&ctx);
+		session.frames = 2048;
+		session.since_key = 2048;
+		assert(!ave_next_is_key(&session, false));
+		session.since_key = get_unaligned_le32(wire + 0x36e8);
+		assert(session.since_key == 5000 && ave_next_is_key(&session, false));
+		ave_sess_free_bufs(&dev, &session);
+	}
+}
+
+/* Which sessions speed over quality changes, and how. */
+static void speed_choice(void)
+{
+	static const struct {
+		const struct ave_fw_layout *layout;
+		u32 codec, width, height, refresh, rc_mode;
+		bool speed, one_pass;
+	} cases[] = {
+		{ &ave_layout_t6050_26b123, 2, 1920, 1080, 0, AVE_RC_VBR, true, false },
+		{ &ave_layout_t6050_26b123, 2, 1920, 1080, 0, AVE_RC_CQ, true, true },
+		{ &ave_layout_t6050_26b123, 2, 1280, 720, 0, AVE_RC_VBR, false, false },
+		{ &ave_layout_t6050_26b123, 2, 1280, 720, 0, AVE_RC_CQ, false, true },
+		/* A block map in the fast mode hangs the encoder. */
+		{ &ave_layout_t6050_26b123, 2, 1920, 1080, 30, AVE_RC_CBR, false, false },
+		{ &ave_layout_t6050_26b123, 2, 3840, 2160, 30, AVE_RC_CQ, false, true },
+		{ &ave_layout_t6050_26b123, 1, 1920, 1080, 0, AVE_RC_CQ, false, false },
+		/* The same commands, but nobody has measured these. */
+		{ &ave_layout_26b8125, 2, 1920, 1080, 0, AVE_RC_CQ, false, false },
+		{ &ave_layout_26b123, 2, 1920, 1080, 0, AVE_RC_CQ, false, false },
+		{ &ave_layout_9003_78_0, 2, 1920, 1080, 0, AVE_RC_CQ, true, false },
+	};
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(cases); i++) {
+		struct ave_params p = {
+			.codec = cases[i].codec, .width = cases[i].width,
+			.height = cases[i].height, .intra_refresh = cases[i].refresh,
+			.rc_mode = cases[i].rc_mode,
+		};
+
+		ave_sess_speed(cases[i].layout, &p);
+		assert(p.speed == cases[i].speed && p.one_pass == cases[i].one_pass);
+	}
+}
+
 static void facts(void)
 {
 	struct ave_dev dev = { .variant = &test_variant,
@@ -719,6 +946,10 @@ int main(int argc, char **argv)
 	t6050_avc_metadata(1920, 1080, 131072);
 	t6050_avc_metadata(1152, 2048, 262144);
 	stopped_memory();
+	block_maps();
+	intra_refresh_commands();
+	picture_qps();
+	speed_choice();
 	facts();
 #else
 	(void)test_regs;

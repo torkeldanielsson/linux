@@ -259,6 +259,30 @@ u32 ave_coded_cap(enum ave_codec codec, u32 width, u32 height, bool ten_bit, boo
 	return max_t(u32, cap, AVE_CODED_MIN);
 }
 
+/* What prioritizing speed over quality changes; the rest of @p is filled in. */
+static void ave_sess_speed(const struct ave_fw_layout *layout, struct ave_params *p)
+{
+	/* H.264 does not get faster from any of this, on macOS either. */
+	if (p->codec != AVE_CODEC_HEVC)
+		return;
+	/*
+	 * Throughput mode 5 instead of 3, as macOS sets it. It is measured
+	 * (Main and Main 10) above 720p on the 9003 layout and on T6050, where
+	 * a picture takes a third less time. The firmware hangs in mode 5 when a
+	 * picture has a block map, and in mode 4 codes it wrong after a picture
+	 * of a session in mode 3, so intra refresh keeps to mode 3.
+	 */
+	p->speed = layout->kind != AVE_LAYOUT_6070 && !p->intra_refresh &&
+		   (!layout->counted || layout->speed_choice) &&
+		   p->width * p->height > 1280 * 720;
+	/*
+	 * Constant QP uses weighted prediction, for which the firmware goes over
+	 * each picture before it codes it. That saves 6 to 15 % of the bits in a
+	 * fade and 1.5 % otherwise, for a third of the time.
+	 */
+	p->one_pass = layout->speed_choice && p->rc_mode == AVE_RC_CQ;
+}
+
 static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 {
 	const struct ave_fw_layout *layout = ctx->ave->layout;
@@ -340,24 +364,29 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	 * P frames only (low delay), or (H.264) intra only.
 	 */
 	p->intra_only = p->codec == AVE_CODEC_H264 && ctx->gop_size == 1;
-	p->bframes = !baseline && !p->intra_only && ctx->b_frames;
-	p->reorder_off = !ctx->b_frames;
+	/*
+	 * A refresh sweep only cleans pictures predicted from the one before,
+	 * so it runs without B-frames.
+	 */
+	p->intra_refresh = p->intra_only ? 0 : ctx->intra_refresh;
+	/* The firmware decides which pictures become B, so nobody could set a QP for them. */
+	p->picture_qp = !ctx->frame_rc && ave_picture_qp_supported(ctx->ave->layout);
+	p->bframes = !baseline && !p->intra_only && !p->intra_refresh &&
+		     !p->picture_qp && ctx->b_frames;
+	p->reorder_off = !ctx->b_frames || p->intra_refresh || p->picture_qp;
 	p->refs = p->intra_only ? 1 : p->bframes ? 5 : 2;
 	p->slots = p->bframes ? 5 : 3;
-	/*
-	 * Speed over quality changes the firmware's throughput mode from 3 to
-	 * 5, as macOS does. It is measured for HEVC (Main and Main 10) above
-	 * 720p on the 9003 layout only; H.264 does not get faster from it (on
-	 * macOS either).
-	 */
-	p->speed = ctx->prioritize_speed && p->codec == AVE_CODEC_HEVC &&
-		   ctx->ave->layout->kind != AVE_LAYOUT_6070 &&
-		   !ctx->ave->layout->counted &&
-		   p->width * p->height > 1280 * 720;
 	p->gop = ctx->gop_size ?: 120;
 
 	p->bitrate = ctx->bitrate;
-	if (ctx->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ) {
+	if (p->picture_qp) {
+		p->rc_mode = AVE_RC_CQ;
+		p->limit_bytes = 0;
+		p->initial_qp = (p->codec == AVE_CODEC_H264 ? &ctx->h264_qps :
+							      &ctx->hevc_qps)->key;
+		p->min_qp = p->bit_depth == 10 ? -AVE_QP_BD_OFFSET_10 : 0;
+		p->max_qp = 51;
+	} else if (ctx->bitrate_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ) {
 		/* One QP for every frame, no data-rate limit, as macOS sets it. */
 		p->rc_mode = AVE_RC_CQ;
 		p->limit_bytes = 0;
@@ -379,6 +408,8 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 		p->limit_bytes = (ctx->bitrate_peak ? max(ctx->bitrate_peak, ctx->bitrate) :
 				  2ULL * ctx->bitrate) / 8;
 	}
+	if (ctx->prioritize_speed)
+		ave_sess_speed(layout, p);
 	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && !p->rate_control &&
 	    p->rc_mode != AVE_RC_CQ)
 		return -EOPNOTSUPP;
@@ -426,9 +457,9 @@ struct ave_buf_req {
 };
 
 #define AVE_MAX_BUF_REQS \
-	(3 + 5 * AVE_MAX_REFS + AVE_6070_LOWRES_RESULTS + 4 + \
+	(3 + 6 * AVE_MAX_REFS + AVE_6070_LOWRES_RESULTS + 4 + \
 	 4 * AVE_NEIGHBOUR_SETS + \
-	 2 * AVE_ENTROPY_SETS * AVE_TILE_BUFS + 4 + 4 * AVE_MAX_SLOTS)
+	 2 * AVE_ENTROPY_SETS * AVE_TILE_BUFS + 4 + 5 * AVE_MAX_SLOTS)
 
 static int ave_buf_req_cmp(const void *a, const void *b)
 {
@@ -614,6 +645,9 @@ static unsigned int ave_sess_reqs(struct ave_dev *ave, struct ave_session *sess,
 	for (unsigned int s = 0; s < p->slots; s++) {
 		ave_req(r, &n, &sess->slot[s].coded, p->coded_cap, 0, 0);
 		ave_req(r, &n, &sess->slot[s].meta, fw->meta_bytes, 0, 0);
+		if (p->intra_refresh)
+			ave_req(r, &n, &sess->slot[s].block_map,
+				ave_block_map_size(p), 0, 0);
 		/* J700 has HEVC slice headers; 26A428 has a new small slot buffer. */
 		if (fw->counted) {
 			ave_req(r, &n, &sess->slot[s].extra, SZ_16K, 0, 0);
@@ -1057,6 +1091,7 @@ static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess)
 		ave_free(ave, &sess->slot[s].meta);
 		ave_free(ave, &sess->slot[s].aux);
 		ave_free(ave, &sess->slot[s].extra);
+		ave_free(ave, &sess->slot[s].block_map);
 		ave_free(ave, &sess->slot[s].bounce);
 		ave_vb2_put(sess->slot[s].output_mem);
 		sess->slot[s].output_mem = NULL;
@@ -1239,6 +1274,7 @@ static void ave_sess_log_map(struct ave_dev *ave, struct ave_session *sess)
 		ave_log_buf(ave, "coded", i, &sess->slot[i].coded);
 		ave_log_buf(ave, "meta", i, &sess->slot[i].meta);
 		ave_log_buf(ave, "aux", i, &sess->slot[i].aux);
+		ave_log_buf(ave, "block_map", i, &sess->slot[i].block_map);
 	}
 }
 

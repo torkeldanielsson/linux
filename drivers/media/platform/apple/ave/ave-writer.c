@@ -185,6 +185,12 @@ static u32 ave_scale_rate(u32 rate, u32 fps_int, u32 fps_num, u32 fps_den)
 #define AVE_THROUGHPUT_QUALITY 3
 #define AVE_THROUGHPUT_SPEED 5
 
+/*
+ * How far motion vectors reach, in whole samples across and down. The
+ * default is 0 (192x96) for H.264 and 4 (320x192) for HEVC.
+ */
+#define AVE_SEARCH_128X64 1
+
 #define AVE_START_ARRAY_LEN 30
 #define AVE_START_INIT_QP_VALUE 26
 
@@ -799,6 +805,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	};
 	bool hevc = p->codec == AVE_CODEC_HEVC;
 	bool cq = p->rc_mode == 3;
+	/* weighted_pred_flag of the HEVC PPS, and the pass that finds the weights */
+	bool weighted = cq && hevc && !p->one_pass;
 	u32 rc_mode;
 	s32 min_qp = p->min_qp;
 	u32 max_qp = p->max_qp;
@@ -815,8 +823,16 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 				(cq ? 0x10 : 0) :
 		hevc ? depth == 8 :
 		       0);
+	/*
+	 * Bit 1 leaves out a pass over the picture that takes about 40 % of
+	 * the time. HEVC with constant QP uses weighted prediction and gets the
+	 * weights from it: without the pass they are wrong and pictures take
+	 * twice the bits, so the pass and weighted_pred_flag go together. H.264
+	 * is the same to the bit, checked where pictures bring their own QP.
+	 */
 	ave_start_put32(cmd, l->geometry_mode,
-			(hevc ? 0x40 : 0) | (cq || p->gen19 ? 0 : 2));
+			(hevc ? 0x40 : 0) |
+			(weighted || (cq && !hevc && !p->picture_qp) || p->gen19 ? 0 : 2));
 	ave_start_put32(cmd, l->geometry_depth, depth);
 	ave_start_put32(cmd, l->const_214, 0x39d);
 	ave_start_put32(cmd, l->const_218, 0x18);
@@ -883,7 +899,13 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->max_qp, max_qp);
 	ave_start_put32(cmd, l->min_qp2, min_qp);
 	ave_start_put32(cmd, l->max_qp2, max_qp);
-	ave_start_put32(cmd, l->rc_flags, cq ? 0 : hevc ? 0x736 : 0x8202);
+	/*
+	 * With adaptive QP on, HEVC takes the QPs of a block map literally
+	 * instead of filling in the unset ones, so intra refresh turns it off.
+	 */
+	ave_start_put32(cmd, l->rc_flags,
+			cq || (hevc && p->intra_refresh) ? 0 :
+			hevc ? 0x736 : 0x8202);
 	ave_start_put32(cmd, l->rc_310, cq ? 0 : 30);
 	if (!hevc)
 		ave_start_put32(cmd, l->h264_380, 1);
@@ -911,6 +933,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 			p->speed ? AVE_THROUGHPUT_SPEED :
 			p->width * p->height > 1280 * 720 ? AVE_THROUGHPUT_QUALITY :
 							    1);
+	if (p->intra_refresh)
+		ave_start_put32(cmd, l->search_range, AVE_SEARCH_128X64);
 	ave_start_put32(cmd, l->coded_w, p->cw);
 	ave_start_put32(cmd, l->coded_h, p->ch);
 	ave_start_put32(cmd, l->coded_h2, p->ch);
@@ -1058,7 +1082,9 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 		ave_start_put32(cmd, l->h264_slice_groups, 0);
 		ave_start_put32(cmd, l->h264_pic_init_qp, 0);
 		ave_start_put8(cmd, l->h264_deblock, 1);
-		ave_start_put8(cmd, l->h264_constrained, 0);
+		/* Refreshed blocks must not predict from damaged inter blocks. */
+		ave_start_put8(cmd, l->h264_constrained, !!p->intra_refresh);
+		ave_start_put8(cmd, l->h264_constrained_copy, !!p->intra_refresh);
 		ave_start_put8(cmd, l->h264_redundant, 0);
 		ave_start_put8(cmd, l->h264_8x8, p->high);
 		ave_start_put8(cmd, l->h264_pps_fw_header, 1);
@@ -1093,10 +1119,14 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->hevc_cq, cq);
 	ave_start_put32(cmd, l->hevc_cq_copy, cq);
 	ave_start_put32(cmd, l->hevc_cq_codec, cq);
-	ave_start_put32(cmd, l->hevc_cq_picture, cq ? 0x100 : 0);
+	ave_start_put32(cmd, l->hevc_cq_picture, weighted ? 0x100 : 0);
 	ave_start_put32(cmd, l->hevc_rc_270c, 2);
 	ave_start_put32(cmd, l->hevc_rc_9604, cq ? 2 : 0);
 	ave_start_put32(cmd, l->hevc_rc_9608, cq ? 0 : 0x10000);
+	if (p->intra_refresh) {
+		ave_start_put8(cmd, l->hevc_constrained, 1);
+		ave_start_put8(cmd, l->hevc_constrained_copy, 1);
+	}
 	/*
 	 * PPS diff_cu_qp_delta_depth: keep the 8x8 quantization-group
 	 * granularity when Gen 19 widens the HEVC CTB from 32x32 (log2=5,
@@ -1236,7 +1266,132 @@ int ave_build_start(struct ave_ctx *ctx, u8 *cmd, size_t len)
 	return 0;
 }
 
+/*
+ * Per-block control map
+ *
+ * The encoder can read one record per block for a picture. H.264 has 16
+ * bytes for each 16x16 macroblock, HEVC 32 bytes for each 32x32 coding tree
+ * block. All words are little endian; what is not listed here is unknown and
+ * left zero.
+ *
+ * H.264 word 0: bit 0 codes the macroblock intra, bit 1 skips it, bits 15:10
+ * hold a QP, all ones for "not set".
+ *
+ * HEVC word 0 has a bit for each block to code intra: 15:0 the 8x8 blocks,
+ * 19:16 the 16x16 blocks, 20 the 32x32 block. Word 1 has the same bits for
+ * blocks to skip, which must stay clear in a key picture: skipping there
+ * hangs the encoder. Bytes 8 to 28 are the QPs of those 21 blocks, largest
+ * block first, 0xff for "not set".
+ *
+ * The records follow the order in which the encoder codes blocks, not raster
+ * order. Rows are taken in groups (four H.264 rows, two HEVC rows) that
+ * advance together, each row a fixed number of blocks behind the one above.
+ */
+#define AVE_AVC_MAP_ROWS 4
+#define AVE_AVC_MAP_LAG 2
+#define AVE_AVC_MAP_WORDS 4
+#define AVE_AVC_MAP_INTRA BIT(0)
+#define AVE_AVC_MAP_NO_QP GENMASK(15, 10)
+#define AVE_HEVC_MAP_ROWS 2
+#define AVE_HEVC_MAP_LAG 1
+#define AVE_HEVC_MAP_WORDS 8
+#define AVE_HEVC_MAP_ALL GENMASK(20, 0)
+
+static u32 ave_map_block(const struct ave_params *p)
+{
+	return p->codec == AVE_CODEC_HEVC ? 32 : 16;
+}
+
+size_t ave_block_map_size(const struct ave_params *p)
+{
+	u32 block = ave_map_block(p);
+	u32 words = block == 32 ? AVE_HEVC_MAP_WORDS : AVE_AVC_MAP_WORDS;
+
+	return (size_t)DIV_ROUND_UP(p->cw, block) * DIV_ROUND_UP(p->ch, block) *
+	       words * sizeof(__le32);
+}
+
+/* Fill a map that codes block rows @first up to @end intra. */
+void ave_block_map_fill(const struct ave_params *p, __le32 *map, u32 first, u32 end)
+{
+	bool hevc = p->codec == AVE_CODEC_HEVC;
+	u32 block = ave_map_block(p);
+	u32 cols = DIV_ROUND_UP(p->cw, block), rows = DIV_ROUND_UP(p->ch, block);
+	u32 group = hevc ? AVE_HEVC_MAP_ROWS : AVE_AVC_MAP_ROWS;
+	u32 lag = hevc ? AVE_HEVC_MAP_LAG : AVE_AVC_MAP_LAG;
+	u32 left = cols * rows;
+
+	for (u32 t = 0; left; t++) {
+		for (u32 lane = 0; lane < group && lane * lag <= t; lane++) {
+			u32 row = (t - lane * lag) / cols * group + lane;
+			bool intra = row >= first && row < end;
+
+			if (row >= rows)
+				continue;
+			if (hevc) {
+				map[0] = cpu_to_le32(intra ? AVE_HEVC_MAP_ALL : 0);
+				map[1] = 0;
+				for (unsigned int i = 2; i < 7; i++)
+					map[i] = cpu_to_le32(U32_MAX);
+				map[7] = cpu_to_le32(0xff);
+				map += AVE_HEVC_MAP_WORDS;
+			} else {
+				map[0] = cpu_to_le32(AVE_AVC_MAP_NO_QP |
+						     (intra ? AVE_AVC_MAP_INTRA : 0));
+				map[1] = 0;
+				map[2] = 0;
+				map[3] = 0;
+				map += AVE_AVC_MAP_WORDS;
+			}
+			left--;
+		}
+	}
+}
+
+/*
+ * Block rows to code intra in picture @pos of a refresh sweep.
+ *
+ * The sweep moves down the picture and everything above it is clean. The
+ * next picture can carry damage back up where its motion vectors point below
+ * the sweep, so a few more lines ahead of it are coded intra as well.
+ *
+ * Motion vectors reach just under 60 lines with the short search range, plus
+ * the interpolation filter. 64 lines came out bit-exact after one sweep on
+ * every clip tried, from 720p to 2160p; 48 lines (H.264) and 32 lines (HEVC)
+ * did not. Each guard row costs about 0.6 dB (H.264) on moving texture.
+ */
+#define AVE_REFRESH_GUARD_LINES 64
+
+void ave_refresh_rows(const struct ave_params *p, u32 pos, u32 *first, u32 *end)
+{
+	u32 block = ave_map_block(p);
+	u32 rows = DIV_ROUND_UP(p->ch, block);
+	u32 guard = AVE_REFRESH_GUARD_LINES / block;
+
+	*first = pos * rows / p->intra_refresh;
+	*end = min((pos + 1) * rows / p->intra_refresh + guard, rows);
+}
+
+bool ave_picture_qp_supported(const struct ave_fw_layout *fw)
+{
+	return fw && fw->process[0].picture_qp && fw->process[1].picture_qp;
+}
+
+/* Whether the next picture is a key picture. The firmware counts the GOP. */
+bool ave_next_is_key(const struct ave_session *sess, bool force_key)
+{
+	return !sess->frames || force_key || sess->p.intra_only ||
+	       sess->since_key >= sess->p.gop;
+}
+
+bool ave_intra_refresh_supported(const struct ave_fw_layout *fw)
+{
+	return fw && fw->process[0].block_map_on && fw->process[1].block_map_on;
+}
+
 #define AVE_PROC_TIMESCALE 14400000ULL
+/* Process rc_update: take the picture's QP in a constant QP session. */
+#define AVE_RC_UPDATE_QP BIT(1)
 #define AVE_PROC_SHDR_ENTRIES 256
 #define AVE_PROC_SHDR_STRIDE 0x400
 #define AVE_PROC_FORCED_TYPE 2
@@ -1494,6 +1649,20 @@ int ave_build_process_planes(struct ave_ctx *ctx, u8 *cmd, size_t len,
 	if (l->low_delay)
 		ave_put32(cmd, l->low_delay,
 			  p->bframes ? 0 : AVE_PROC_LOW_DELAY);
+	if (p->picture_qp) {
+		ave_put32(cmd, l->rc_update, AVE_RC_UPDATE_QP);
+		ave_put32(cmd, l->picture_qp, ave_next_is_key(sess, force_key) ?
+			  sess->qps.key : sess->qps.inter);
+	}
+	if (p->intra_refresh) {
+		u32 first = 0, end = 0;
+
+		if (sess->frames && !force_key)
+			ave_refresh_rows(p, sess->refresh_pos, &first, &end);
+		ave_block_map_fill(p, s->block_map.cpu, first, end);
+		cmd[l->block_map_on] = 1;
+		ave_put64(cmd, l->block_map, s->block_map.dma);
+	}
 	return 0;
 }
 

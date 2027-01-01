@@ -15,6 +15,8 @@ static void mutex_unlock(struct mutex *m)
 }
 
 #define lockdep_assert_held(m) assert((m)->held)
+typedef u32 __le32;
+#define cpu_to_le32(v) ((__le32)(v))
 
 struct ave_dev {
 	struct mutex hw_lock; /* guards firmware and stopped-session state */
@@ -166,5 +168,8 @@ static void ave_debugfs_save(struct ave_dev *ave, enum ave_codec codec,
 {
 }
 
+#ifndef TEST_BASELINE
+size_t ave_block_map_size(const struct ave_params *p);
+#endif
 static inline void ave_usage_frame_begin(int *u) { }
 static inline void ave_usage_frame_done(int *u) { }

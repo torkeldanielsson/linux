@@ -263,7 +263,12 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 	.coded_h = 0x3230, \
 	.coded_h2 = 0x32a0,
 
-#define AVE_LAYOUT_26A428_FIELDS(rate_copy, hevc_low_delay, dyn_rc) \
+/*
+ * @blocks: the build's per-block map, motion search range and constrained intra
+ * prediction fields have been checked, which intra refresh needs, and so have
+ * its per-picture QP fields.
+ */
+#define AVE_LAYOUT_26A428_FIELDS(rate_copy, hevc_low_delay, dyn_rc, blocks) \
 	.abi = &ave_abi_9003, \
 	.kind = AVE_LAYOUT_26A428, \
 	.encode_ready = true, \
@@ -286,6 +291,9 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.h264_crop_bottom = 0x3808, \
 			.h264_cabac = 0x380c, \
 			.h264_8x8 = 0x3823, \
+			.h264_constrained = (blocks) ? 0x3821 : 0, \
+			.h264_constrained_copy = (blocks) ? 0x3b0b : 0, \
+			.search_range = (blocks) ? 0x3764 : 0, \
 			.geometry_mode = 0x31f8, \
 			.geometry_depth = 0x3234, \
 			.profile_idc = 0x3a98, \
@@ -338,6 +346,9 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.hevc_cq_codec = 0x37c8, \
 			.hevc_cq_picture = 0x9e38, \
 			.hevc_vui = 0x80a4, \
+			.hevc_constrained = (blocks) ? 0x9df0 : 0, \
+			.hevc_constrained_copy = (blocks) ? 0xbf70 : 0, \
+			.search_range = (blocks) ? 0x3764 : 0, \
 		}, \
 	}, \
 	.process = { \
@@ -366,6 +377,10 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.meta_size = 0x58b8, \
 			.extra = 0x58c0, \
 			.frame_buf = 0x58d8, \
+			.block_map_on = (blocks) ? 0x13ae : 0, \
+			.block_map = (blocks) ? 0x5890 : 0, \
+			.rc_update = (blocks) ? 0x1330 : 0, \
+			.picture_qp = (blocks) ? 0x133c : 0, \
 			.frame_size = 0x58e0, \
 		}, \
 		[1] = { \
@@ -394,6 +409,10 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.extra = 0x6068, \
 			.crop = 0x3190, \
 			.low_delay = hevc_low_delay, \
+			.block_map_on = (blocks) ? 0x1b56 : 0, \
+			.block_map = (blocks) ? 0x6038 : 0, \
+			.rc_update = (blocks) ? 0x1ad8 : 0, \
+			.picture_qp = (blocks) ? 0x1ae4 : 0, \
 		}, \
 	}, \
 	.result = { \
@@ -416,7 +435,7 @@ const struct ave_fw_layout ave_layout_26a428 = {
 	 * +0x320c (60 at 60 fps), and 3 at Process +0xce4 for HEVC without
 	 * B-frames.
 	 */
-	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 0)
+	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 0, 0)
 	/* 60 fps and sessions without B-frames encode on the M5 (J815). */
 	.any_gop = true,
 };
@@ -430,22 +449,24 @@ const struct ave_fw_layout ave_layout_26a428 = {
 const struct ave_fw_layout ave_layout_26b123 = {
 	.name = "26B123",
 	.bytes = { { 0x3b40, 0x6e08 }, { 0x13ee0, 0x78c8 } },
-	AVE_LAYOUT_26A428_FIELDS(0, 0, 1)
+	AVE_LAYOUT_26A428_FIELDS(0, 0, 1, 0)
 	.any_gop = true,
 };
 
 /*
  * The T6050 build of macOS 27.2 (26B123), as the J714s runs it: the 26A428
  * command sizes, unlike the 26B123 builds of other chips, with the per-frame
- * rate-control and forced-keyframe Process offsets.
+ * rate-control and forced-keyframe Process offsets. The per-block map is
+ * checked on this build only.
  */
 const struct ave_fw_layout ave_layout_t6050_26b123 = {
 	.name = "T6050 26B123",
 	.bytes = { { 0x3b40, 0x6df8 }, { 0x13ee0, 0x78b8 } },
-	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 1)
+	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 1, 1)
 	.start[1].hevc_rps = 0xe0d8,
 	.any_gop = true,
 	.reuse_stopped = true,
+	.speed_choice = true,
 };
 
 /*
@@ -455,7 +476,7 @@ const struct ave_fw_layout ave_layout_t6050_26b123 = {
 const struct ave_fw_layout ave_layout_26b8125 = {
 	.name = "26B8125",
 	.bytes = { { 0x3b40, 0x6df8 }, { 0x13ee0, 0x78b8 } },
-	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 1)
+	AVE_LAYOUT_26A428_FIELDS(0x320c, 0xce4, 1, 0)
 	.any_gop = true,
 };
 
