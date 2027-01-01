@@ -5,6 +5,7 @@
 #include <linux/align.h>
 #include <linux/log2.h>
 #include <linux/math.h>
+#include <linux/minmax.h>
 #include <linux/sizes.h>
 #include <linux/types.h>
 
@@ -168,6 +169,34 @@ static inline u32 ave_6070_entropy_aux_size(u32 width, u32 height, bool hevc)
 static inline u32 ave_6070_mb_input_size(u32 width, u32 height)
 {
 	return ALIGN(ALIGN(width, 32) * DIV_ROUND_UP(height, 32), 4096);
+}
+
+/*
+ * May a buffer of @alloc bytes from a stopped session serve a new one that
+ * asks for @want, and better than one of @best bytes (0: none yet)? It must
+ * not waste more than half: small sessions would use up what large ones need.
+ */
+static inline bool ave_reuse_fits(size_t want, size_t alloc, size_t best)
+{
+	return alloc >= want && alloc / 2 <= want && (!best || alloc < best);
+}
+
+/*
+ * May no more sessions wait to be freed? As many as run at once always may,
+ * whatever their size. More may as long as they keep to a quarter of the DMA
+ * window (0: unknown), which running sessions need too, and to a sixteenth of
+ * the memory.
+ */
+static inline bool ave_stopped_too_much(unsigned int count, unsigned int always,
+					u64 bytes, u64 ram, u64 window)
+{
+	u64 limit = ram / 16;
+
+	if (count < always)
+		return false;
+	if (window)
+		limit = min(limit, window / 4);
+	return bytes >= limit;
 }
 
 #endif

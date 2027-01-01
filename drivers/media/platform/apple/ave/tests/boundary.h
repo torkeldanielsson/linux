@@ -1,6 +1,25 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Only the hardware/IPC boundary is mocked. The test uses real session types. */
+struct mutex { bool held; };
+
+static void mutex_lock(struct mutex *m)
+{
+	assert(!m->held);
+	m->held = true;
+}
+
+static void mutex_unlock(struct mutex *m)
+{
+	assert(m->held);
+	m->held = false;
+}
+
+#define lockdep_assert_held(m) assert((m)->held)
+
 struct ave_dev {
+	struct mutex hw_lock; /* guards firmware and stopped-session state */
+	struct ave_session *failed_sessions;
+	unsigned int failed_count;
 	struct ave_ctx *sessions[AVE_MAX_SESSIONS];
 	u32 next_client, text_crc, data_crc;
 	dma_addr_t extra0_dma;
@@ -79,6 +98,7 @@ static void ave_free(struct ave_dev *ave, struct ave_buf *buf)
 {
 	if (buf->cpu)
 		free_count++;
+	free(buf->cpu);
 	memset(buf, 0, sizeof(*buf));
 }
 
@@ -86,12 +106,16 @@ static int ave_alloc_padded(struct ave_dev *ave, struct ave_buf *buf,
 			    size_t size, size_t alloc, unsigned long attrs)
 {
 	assert(size);
+	if (buf->cpu)
+		return 0;
 	buf->size = size;
 	buf->alloc = ALIGN(max(size, alloc), SZ_16K);
 	buf->dma = next_dma;
 	next_dma += ALIGN(buf->alloc, 0x100000);
 	buf->attrs = attrs;
-	buf->cpu = (void *)1;
+	/* Only what the driver writes needs real memory behind it. */
+	buf->cpu = calloc(1, attrs & DMA_ATTR_NO_KERNEL_MAPPING ? 1 : buf->alloc);
+	assert(buf->cpu);
 	alloc_count++;
 	return 0;
 }

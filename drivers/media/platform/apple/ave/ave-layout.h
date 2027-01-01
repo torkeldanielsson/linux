@@ -403,6 +403,12 @@ struct ave_fw_layout {
 	 * has been shown to encode without B-frames and at other rates too.
 	 */
 	bool any_gop;
+	/*
+	 * A new session may take over the buffers of one that was closed while
+	 * the firmware kept running. Set where these were seen to stay unwritten
+	 * after Close.
+	 */
+	bool reuse_stopped;
 };
 
 extern const struct ave_fw_abi ave_abi_9003, ave_abi_6070;
@@ -411,6 +417,7 @@ extern const struct ave_fw_layout ave_layout_6070_11_1;
 /* Not selectable until its loader TEXT CRC is measured and qualified. */
 extern const struct ave_fw_layout ave_layout_26a428, ave_layout_26b123;
 extern const struct ave_fw_layout ave_layout_t6050_26b123;
+extern const struct ave_fw_layout ave_layout_26b8125;
 const struct ave_fw_layout *ave_layout_for_crc(u32 crc);
 
 #endif

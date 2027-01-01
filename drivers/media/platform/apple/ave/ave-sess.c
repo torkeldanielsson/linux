@@ -16,6 +16,7 @@
 #include <linux/iommu.h>
 #include <linux/log2.h>
 #include <linux/math64.h>
+#include <linux/mm.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
@@ -27,6 +28,7 @@
 #include <media/videobuf2-v4l2.h>
 
 #include "ave.h"
+#include "ave-sizes.h"
 #include "ave-regs.h"
 #include "ave-mctf.h"
 
@@ -450,7 +452,8 @@ static void ave_req(struct ave_buf_req *r, unsigned int *n, struct ave_buf *b, s
  * the buffers are mapped largest first: the smaller ones then fill the
  * alignment gaps the large ones leave.
  */
-static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+static unsigned int ave_sess_reqs(struct ave_dev *ave, struct ave_session *sess,
+				  struct ave_buf_req *r)
 {
 	const struct ave_params *p = &sess->p;
 	const struct ave_fw_layout *fw = ave->layout;
@@ -464,34 +467,14 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 	u32 w16 = DIV_ROUND_UP(w, 16), w32 = DIV_ROUND_UP(w, 32);
 	u32 h32 = DIV_ROUND_UP(h, 32), h64 = DIV_ROUND_UP(h, 64);
 	bool gen19 = ave->variant->device_type >= 29;
-	const unsigned long nomap = DMA_ATTR_NO_KERNEL_MAPPING;
+	/* zeroing for another session needs a kernel mapping */
+	const unsigned long nomap = fw->reuse_stopped ? 0 : DMA_ATTR_NO_KERNEL_MAPPING;
 	size_t ref_a, ref_a_alloc, ref_b, ref_b_alloc, ref_c, ref_c_alloc, ref_d;
-	size_t ref_e, ref_f, mb_size, row_a, row_b, tile, mapped = 0;
-	struct ave_buf_req *r;
+	size_t ref_e, ref_f, mb_size, row_a, row_b, tile;
 	unsigned int n = 0;
-	int ret = 0;
 
 	static_assert(AVE_6070_LOWRES_RESULTS >= AVE_MAX_REFS,
 		      "ref_d array must hold AVE_MAX_REFS entries");
-	r = kcalloc(AVE_MAX_BUF_REQS, sizeof(*r), GFP_KERNEL);
-	if (!r)
-		return -ENOMEM;
-	sess->codec_state_bytes = fw->codec_state_bytes[p->codec - 1];
-	if (sess->codec_state_bytes) {
-		sess->codec_state = kzalloc(sess->codec_state_bytes, GFP_KERNEL);
-		if (!sess->codec_state) {
-			kfree(r);
-			return -ENOMEM;
-		}
-		ret = ave_init_codec_state(sess);
-		if (ret) {
-			kfree(sess->codec_state);
-			sess->codec_state = NULL;
-			sess->codec_state_bytes = 0;
-			kfree(r);
-			return ret;
-		}
-	}
 
 	if (fw6070) {
 		ref_a = ave_6070_recon_layout(w, h, p->bit_depth).bytes;
@@ -651,17 +634,161 @@ static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
 	}
 
 	sort(r, n, sizeof(*r), ave_buf_req_cmp, NULL);
-	for (unsigned int i = 0; i < n && !ret; i++) {
-		ret = ave_alloc_padded(ave, r[i].b, r[i].size, r[i].alloc, r[i].attrs);
-		mapped += r[i].b->alloc;
+	return n;
+}
+
+/* What the stopped sessions hold; caller holds hw_lock. */
+static u64 ave_sess_stopped_bytes(struct ave_dev *ave)
+{
+	struct ave_session *sess;
+	u64 bytes = 0;
+
+	lockdep_assert_held(&ave->hw_lock);
+	for (sess = ave->failed_sessions; sess; sess = sess->failed_next)
+		bytes += sess->held;
+	return bytes;
+}
+
+/* Stopped sessions keep so much memory that no other may start. */
+bool ave_sess_stopped_full(struct ave_dev *ave)
+{
+	struct iommu_domain *domain;
+	u64 window;
+
+	if (!ave->layout->reuse_stopped)
+		return ave->failed_count >= AVE_MAX_SESSIONS;
+	domain = iommu_get_domain_for_dev(ave->dev);
+	window = domain ? domain->geometry.aperture_end -
+			  domain->geometry.aperture_start : 0;
+	return ave_stopped_too_much(ave->failed_count, AVE_MAX_SESSIONS,
+				    ave_sess_stopped_bytes(ave),
+				    PFN_PHYS((u64)totalram_pages()), window);
+}
+
+static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess);
+
+/*
+ * Take over what fits from stopped sessions: for each buffer the smallest
+ * that is large enough, but none more than twice as large. It stays mapped
+ * at its address and never leaves the encoder, so a write by an engine that
+ * has not quite stopped can reach nothing but encoder memory. @r2 is room
+ * for another list. Caller holds hw_lock.
+ */
+static size_t ave_sess_take_bufs(struct ave_dev *ave, struct ave_session *sess,
+				 struct ave_buf_req *r, unsigned int n,
+				 struct ave_buf_req *r2)
+{
+	struct ave_session **p = &ave->failed_sessions, *old;
+	size_t taken = 0;
+
+	lockdep_assert_held(&ave->hw_lock);
+	while ((old = *p)) {
+		unsigned int n2 = old->reusable ? ave_sess_reqs(ave, old, r2) : 0;
+
+		for (unsigned int i = 0; i < n && n2; i++) {
+			size_t want = PAGE_ALIGN(max(r[i].size, r[i].alloc));
+			struct ave_buf *best = NULL;
+
+			if (r[i].b->cpu)
+				continue;
+			for (unsigned int k = 0; k < n2; k++) {
+				struct ave_buf *b = r2[k].b;
+
+				if (b->cpu && b->attrs == r[i].attrs &&
+				    ave_reuse_fits(want, b->alloc, best ? best->alloc : 0))
+					best = b;
+			}
+			if (!best)
+				continue;
+			*r[i].b = *best;
+			best->cpu = NULL;
+			r[i].b->size = r[i].size;
+			old->held -= best->alloc;
+			taken += best->alloc;
+		}
+		if (old->reusable && !old->held) {
+			*p = old->failed_next;
+			ave->failed_count--;
+			ave_sess_free_bufs(ave, old);
+			kfree(old);
+		} else {
+			p = &old->failed_next;
+		}
 	}
-	kfree(r);
+	sess->second_hand = taken;
+	return taken;
+}
+
+static int ave_sess_alloc(struct ave_dev *ave, struct ave_session *sess)
+{
+	const struct ave_fw_layout *fw = ave->layout;
+	struct ave_buf_req *r;
+	unsigned int n;
+	size_t taken = 0;
+	int ret = 0;
+
+	sess->codec_state_bytes = fw->codec_state_bytes[sess->p.codec - 1];
+	if (sess->codec_state_bytes) {
+		sess->codec_state = kzalloc(sess->codec_state_bytes, GFP_KERNEL);
+		if (!sess->codec_state)
+			return -ENOMEM;
+		ret = ave_init_codec_state(sess);
+		if (ret)
+			return ret;
+	}
+
+	/* the second half lists the buffers of a stopped session */
+	r = kcalloc(fw->reuse_stopped ? 2 * AVE_MAX_BUF_REQS : AVE_MAX_BUF_REQS,
+		    sizeof(*r), GFP_KERNEL);
+	if (!r)
+		return -ENOMEM;
+	n = ave_sess_reqs(ave, sess, r);
+	if (READ_ONCE(ave->failed_sessions)) {
+		bool busy = ave->witness_unusable;
+
+		mutex_lock(&ave->hw_lock);
+		if (fw->reuse_stopped)
+			taken = ave_sess_take_bufs(ave, sess, r, n,
+						   r + AVE_MAX_BUF_REQS);
+		for (unsigned int i = 0; i < AVE_MAX_SESSIONS; i++)
+			busy |= !!ave->sessions[i];
+		if (busy && ave_sess_stopped_full(ave))
+			ret = -EBUSY;
+		mutex_unlock(&ave->hw_lock);
+		if (ret) {
+			sess->held = taken;
+			kfree(r);
+			return ret;
+		}
+	}
+	/* New buffers come zeroed. This takes a while, so without the lock. */
+	for (unsigned int i = 0; i < n; i++)
+		if (r[i].b->cpu) {
+			memset(r[i].b->cpu, 0, r[i].b->alloc);
+			r[i].size = 0;
+		}
+	for (unsigned int i = 0; i < n && !ret; i++)
+		if (r[i].size)
+			ret = ave_alloc_padded(ave, r[i].b, r[i].size, r[i].alloc,
+					       r[i].attrs);
+	for (unsigned int i = 0; i < n; i++)
+		if (r[i].b->cpu)
+			sess->held += r[i].b->alloc;
 	if (ret) {
-		dev_err(ave->dev, "out of encoder DMA space after %zu MiB of session buffers\n",
-			mapped >> 20);
+		dev_err(ave->dev, "out of encoder DMA space after %llu MiB of session buffers\n",
+			sess->held >> 20);
+		/* Only taken buffers stay in quarantine if allocation fails. */
+		for (unsigned int i = 0; i < n; i++)
+			if (r[i].size && r[i].b->cpu) {
+				sess->held -= r[i].b->alloc;
+				ave_free(ave, r[i].b);
+			}
+		kfree(r);
 		return -ENOMEM;
 	}
-	dev_dbg(ave->dev, "session buffers: %u, %zu KiB mapped\n", n, mapped >> 10);
+	kfree(r);
+	dev_dbg(ave->dev, "session buffers: %u, %llu KiB mapped, %zu KiB of it from stopped sessions\n",
+		n, sess->held >> 10, taken >> 10);
 	return 0;
 }
 
@@ -875,6 +1002,16 @@ int ave_sess_mctf_borrow(struct ave_ctx *ctx)
 	return 0;
 }
 
+/* Let go of the client's pictures. */
+static void ave_sess_put_inputs(struct ave_session *sess)
+{
+	for (unsigned int s = 0; s < AVE_MAX_SLOTS; s++)
+		for (unsigned int i = 0; i < ARRAY_SIZE(sess->slot[s].input_mem); i++) {
+			ave_vb2_put(sess->slot[s].input_mem[i]);
+			sess->slot[s].input_mem[i] = NULL;
+		}
+}
+
 static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess)
 {
 	ave_mctf_pool_return(ave, sess);
@@ -921,13 +1058,10 @@ static void ave_sess_free_bufs(struct ave_dev *ave, struct ave_session *sess)
 		ave_free(ave, &sess->slot[s].aux);
 		ave_free(ave, &sess->slot[s].extra);
 		ave_free(ave, &sess->slot[s].bounce);
-		for (unsigned int i = 0; i < ARRAY_SIZE(sess->slot[s].input_mem); i++) {
-			ave_vb2_put(sess->slot[s].input_mem[i]);
-			sess->slot[s].input_mem[i] = NULL;
-		}
 		ave_vb2_put(sess->slot[s].output_mem);
 		sess->slot[s].output_mem = NULL;
 	}
+	ave_sess_put_inputs(sess);
 	kfree(sess->codec_state);
 	sess->codec_state = NULL;
 	sess->codec_state_bytes = 0;
@@ -967,6 +1101,7 @@ int ave_sess_input(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buffe
 	size_t frame = (size_t)p->stride * p->ch * 3 / 2;
 	struct ave_buf *b = &sess->slot[slot].bounce;
 	const u8 *from;
+	bool had;
 	u8 *to;
 	int ret;
 
@@ -1045,11 +1180,14 @@ int ave_sess_input(struct ave_ctx *ctx, unsigned int slot, struct vb2_v4l2_buffe
 		return 0;
 	}
 
+	had = b->cpu;
 	ret = ave_alloc(ctx->ave, b, frame, 0);
 	if (ret) {
 		dev_err(ctx->ave->dev, "no room to copy %u byte stride input\n", stride);
 		return ret;
 	}
+	if (!had)
+		sess->held += b->alloc;
 	to = b->cpu;
 	for (u32 row = 0; row < rows; row++)
 		memcpy(to + row * p->stride, from + row * stride, width);
@@ -1104,6 +1242,24 @@ static void ave_sess_log_map(struct ave_dev *ave, struct ave_session *sess)
 	}
 }
 
+/* Keep a stopped session, see ave_sess_destroy(). */
+static void ave_sess_quarantine(struct ave_dev *ave, struct ave_session *sess)
+{
+	lockdep_assert_held(&ave->hw_lock);
+	if (!sess->mctf_borrowed)
+		ave->failed_count++;
+	sess->reusable = ave->layout->reuse_stopped && !sess->mctf &&
+			 (sess->clean || !sess->handed);
+	/*
+	 * Every picture was answered. ave_deliver() lets go of the client's
+	 * memory then, but did not get to the last ones when the client stopped.
+	 */
+	if (sess->reusable && sess->clean)
+		ave_sess_put_inputs(sess);
+	sess->failed_next = ave->failed_sessions;
+	ave->failed_sessions = sess;
+}
+
 /* Work out the parameters and allocate the buffers; no firmware access. */
 struct ave_session *ave_sess_create(struct ave_ctx *ctx)
 {
@@ -1119,6 +1275,12 @@ struct ave_session *ave_sess_create(struct ave_ctx *ctx)
 		ret = ave_sess_params(ctx, &sess->p);
 		if (!ret)
 			ret = ave_sess_alloc(ctx->ave, sess);
+	}
+	if (ret && sess->second_hand) {
+		mutex_lock(&ctx->ave->hw_lock);
+		ave_sess_quarantine(ctx->ave, sess);
+		mutex_unlock(&ctx->ave->hw_lock);
+		return ERR_PTR(ret);
 	}
 	if (ret) {
 		ave_sess_free_bufs(ctx->ave, sess);
@@ -1147,7 +1309,8 @@ struct ave_session *ave_sess_create(struct ave_ctx *ctx)
  * recovery path has seen the reset witness. A session the firmware never
  * saw is freed now, unless the DMA domain stopped being strict, when even
  * that waits. An MCTF session's DMA memory is the device pool, which is
- * only handed back, never freed.
+ * only handed back, never freed. Buffers taken over from a quarantined
+ * session stay in quarantine even if this one never reached the firmware.
  */
 static bool ave_sess_domain_unsafe(struct ave_dev *ave)
 {
@@ -1164,18 +1327,15 @@ void ave_sess_destroy(struct ave_ctx *ctx)
 	if (!sess)
 		return;
 	mutex_lock(&ave->hw_lock);
-	if (sess->handed || ave_sess_domain_unsafe(ave)) {
-		if (!sess->handed)
+	if (sess->handed || sess->second_hand || ave_sess_domain_unsafe(ave)) {
+		if (!sess->handed && !sess->second_hand)
 			dev_err(ave->dev, "DMA domain is no longer strict; keeping session memory\n");
 		/* From here nothing may write the pool; the reap checks it. */
 		if (sess->mctf_borrowed && test_bit(AVE_MCTF_POOL_READY, &ave->mctf_pool_flags)) {
 			ave->mctf_pool_crc = ave_mctf_pool_crc(ave);
 			ave->mctf_pool_crc_valid = true;
 		}
-		if (!sess->mctf_borrowed)
-			ave->failed_count++;
-		sess->failed_next = ave->failed_sessions;
-		ave->failed_sessions = sess;
+		ave_sess_quarantine(ave, sess);
 	} else {
 		ave_sess_free_bufs(ave, sess);
 		kfree(sess);

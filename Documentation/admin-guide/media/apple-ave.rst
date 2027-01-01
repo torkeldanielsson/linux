@@ -105,6 +105,9 @@ Limits
   controls set a minimum, and the driver raises it as needed.
 - Each encoder runs two streams at a time, or one with the firmware of macOS
   13.5. One more fails with ``EBUSY``.
+  A stream that stops while another runs keeps its memory. With firmware build
+  26B123 on T6050 the next stream uses it. When stopped streams hold too
+  much of it, a new one fails with ``EBUSY`` until the running ones have ended.
 - A queue has at most 16 buffers. The CAPTURE queue gets fewer for large
   pictures. The OUTPUT queue gets at least eight.
 - The firmware holds up to five frames. CAPTURE buffers come in bitstream order,

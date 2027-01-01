@@ -12,6 +12,10 @@ kernel-facing declarations are omitted. shim.h supplies host primitives;
 boundary.h replaces IPC, DMA and logging. This does not validate the kernel
 API integration, DART mappings, boot sequence or output extraction.
 
+It also stops sessions and starts others: the memory of a stopped session goes
+to the next one zeroed, or stays where it is if it does not fit, the Close was
+not answered or the firmware build is not known to be done with it.
+
 --compare-baseline PATH builds an older AVE source directory and compares
 all bytes of 288 synthetic sessions (1,440 Start/Process commands, including
 headers, addresses and zero padding). It covers both codecs, geometry,

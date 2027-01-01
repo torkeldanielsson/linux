@@ -72,6 +72,36 @@ static void check_idr_interval(const struct ave_fw_layout *layout, u32 codec,
 	ave_sess_free_bufs(&dev, &session);
 }
 
+/* The set that the slice after 2048 pictures names: the previous picture. */
+static void hevc_reference_set(void)
+{
+	struct ave_dev dev = { .variant = &test_variant,
+			       .layout = &ave_layout_t6050_26b123 };
+
+	for (unsigned int bframes = 0; bframes < 2; bframes++) {
+		struct ave_session session = {};
+		struct ave_ctx ctx = { .ave = &dev, .sess = &session };
+
+		params(&session.p, AVE_CODEC_HEVC, 640, 360);
+		session.p.bframes = bframes;
+		start(&ctx);
+		assert(get_unaligned_le32(wire + 0xe0d8) == !bframes);
+		assert(get_unaligned_le32(wire + 0xe10c) == !bframes);
+		assert(get_unaligned_le32(wire + 0xe110) == 0);
+		assert(wire[0xe134] == !bframes);
+		assert(get_unaligned_le32(wire + 0xe1bc) == (bframes ? 0 : U32_MAX));
+		assert(get_unaligned_le32(wire + 0xe23c) == !bframes);
+		ave_sess_free_bufs(&dev, &session);
+	}
+	check_idr_interval(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B123),
+			   AVE_CODEC_HEVC, false, 65535, 65535);
+	/* These have the same commands, but nobody has checked the set there. */
+	check_idr_interval(ave_layout_for_crc(AVE_FW_TEXT_CRC_T6050_26B8125),
+			   AVE_CODEC_HEVC, false, 65535, 2048);
+	check_idr_interval(ave_layout_for_crc(AVE_FW_TEXT_CRC_T8142_26B123),
+			   AVE_CODEC_HEVC, false, 65535, 2048);
+}
+
 static void t6050_avc_metadata(u32 width, u32 height, size_t luma)
 {
 	struct ave_dev dev = { .variant = &test_variant,
@@ -84,6 +114,141 @@ static void t6050_avc_metadata(u32 width, u32 height, size_t luma)
 	assert(session.ref_b[0].alloc == luma * 5 / 4);
 	assert(session.ref_f[0].size == luma / 4);
 	ave_sess_free_bufs(&dev, &session);
+}
+
+static struct ave_session *stopped_session(struct ave_dev *dev, u32 codec, u32 w,
+					   u32 h, bool clean)
+{
+	struct ave_session *sess = calloc(1, sizeof(*sess));
+
+	assert(sess);
+	params(&sess->p, codec, w, h);
+	assert(ave_sess_alloc(dev, sess) == 0);
+	assert(sess->held);
+	sess->handed = true;
+	sess->clean = clean;
+	/* What it leaves behind must not reach the next session. */
+	for (unsigned int i = 0; i < sess->p.refs; i++)
+		if (sess->ref_b[i].cpu && !sess->ref_b[i].attrs)
+			memset(sess->ref_b[i].cpu, 0x5a, sess->ref_b[i].size);
+	mutex_lock(&dev->hw_lock);
+	ave_sess_quarantine(dev, sess);
+	mutex_unlock(&dev->hw_lock);
+	return sess;
+}
+
+static void drop_stopped(struct ave_dev *dev)
+{
+	struct ave_session *sess;
+
+	while ((sess = dev->failed_sessions)) {
+		dev->failed_sessions = sess->failed_next;
+		ave_sess_free_bufs(dev, sess);
+		kfree(sess->codec_state);
+		kfree(sess);
+	}
+	dev->failed_count = 0;
+}
+
+/*
+ * A new session takes over the memory of one that was closed, at the same
+ * addresses and zeroed, and only if the Close was answered and the firmware
+ * is known to be done with it.
+ */
+static void stopped_memory(void)
+{
+	static const u32 untested[] = {
+		AVE_FW_TEXT_CRC_T6050_26B8125, AVE_FW_TEXT_CRC_T8142_26B123,
+		AVE_FW_TEXT_CRC_T8132_26B123,
+	};
+	struct ave_dev dev = { .variant = &test_variant,
+			       .layout = &ave_layout_t6050_26b123 };
+	unsigned int allocs;
+	u64 held;
+
+	for (unsigned int codec = 1; codec <= 2; codec++) {
+		struct ave_session next = {}, small = {}, *old;
+
+		/* The same settings again: nothing new, nothing left over. */
+		old = stopped_session(&dev, codec, 1920, 1080, true);
+		held = old->held;
+		assert(dev.failed_count == 1 && old->reusable);
+		allocs = alloc_count;
+		params(&next.p, codec, 1920, 1080);
+		assert(ave_sess_alloc(&dev, &next) == 0);
+		assert(alloc_count == allocs && next.second_hand && next.held == held);
+		assert(!dev.failed_sessions && !dev.failed_count);
+		for (unsigned int i = 0; i < next.p.refs; i++)
+			for (size_t k = 0; next.ref_b[i].cpu && k < next.ref_b[i].alloc; k++)
+				assert(!((u8 *)next.ref_b[i].cpu)[k]);
+		ave_sess_free_bufs(&dev, &next);
+
+		/* A much smaller one leaves the large buffers alone. */
+		old = stopped_session(&dev, codec, 3840, 2160, true);
+		held = old->held;
+		params(&small.p, codec, 640, 360);
+		assert(ave_sess_alloc(&dev, &small) == 0);
+		assert(dev.failed_sessions == old && dev.failed_count == 1);
+		mutex_lock(&dev.hw_lock);
+		assert(ave_sess_stopped_bytes(&dev) == old->held && old->held > held / 2);
+		mutex_unlock(&dev.hw_lock);
+		ave_sess_free_bufs(&dev, &small);
+		drop_stopped(&dev);
+
+		/*
+		 * Past the stopped limit beside a running stream, a mismatched
+		 * session fails without allocating new buffers, while one that
+		 * matches takes over a stopped session and succeeds.
+		 */
+		old = stopped_session(&dev, codec, 3840, 2160, false);
+		held = old->held + stopped_session(&dev, codec, 3840, 2160, true)->held;
+		dev.sessions[0] = (struct ave_ctx *)1;
+		allocs = alloc_count;
+		old = calloc(1, sizeof(*old));
+		assert(old);
+		params(&old->p, codec, 640, 360);
+		assert(ave_sess_alloc(&dev, old) == -EBUSY && alloc_count == allocs);
+		assert(old->second_hand);
+		mutex_lock(&dev.hw_lock);
+		ave_sess_quarantine(&dev, old);
+		assert(ave_sess_stopped_bytes(&dev) == held);
+		mutex_unlock(&dev.hw_lock);
+		memset(&next, 0, sizeof(next));
+		params(&next.p, codec, 3840, 2160);
+		assert(ave_sess_alloc(&dev, &next) == 0 && alloc_count == allocs);
+		assert(dev.failed_count == 1 && next.held + dev.failed_sessions->held == held);
+		dev.sessions[0] = NULL;
+		ave_sess_free_bufs(&dev, &next);
+		drop_stopped(&dev);
+
+		/* Not after an unanswered Close, not where it was never tested. */
+		old = stopped_session(&dev, codec, 1280, 720, false);
+		assert(!old->reusable);
+		memset(&next, 0, sizeof(next));
+		params(&next.p, codec, 1280, 720);
+		assert(ave_sess_alloc(&dev, &next) == 0);
+		assert(!next.second_hand && dev.failed_sessions == old);
+		ave_sess_free_bufs(&dev, &next);
+		drop_stopped(&dev);
+
+		for (unsigned int i = 0; i < ARRAY_SIZE(untested); i++) {
+			dev.layout = ave_layout_for_crc(untested[i]);
+			old = stopped_session(&dev, codec, 640, 360, true);
+			assert(!old->reusable && old->clean);
+			old = stopped_session(&dev, codec, 640, 360, true);
+			assert(!old->reusable && dev.failed_count == 2);
+			dev.sessions[0] = (struct ave_ctx *)1;
+			allocs = alloc_count;
+			memset(&small, 0, sizeof(small));
+			params(&small.p, codec, 640, 360);
+			assert(ave_sess_alloc(&dev, &small) == -EBUSY && alloc_count == allocs);
+			dev.sessions[0] = NULL;
+			drop_stopped(&dev);
+		}
+		dev.layout = &ave_layout_t6050_26b123;
+	}
+	assert(alloc_count == free_count);
+	puts("ok: memory of stopped sessions, taken over zeroed or left alone");
 }
 
 static void facts(void)
@@ -547,11 +712,13 @@ int main(int argc, char **argv)
 	check_idr_interval(&ave_layout_26b123, AVE_CODEC_HEVC, false, 2049, 2048);
 	check_idr_interval(&ave_layout_26a428, AVE_CODEC_HEVC, false, 65535, 2048);
 	check_idr_interval(&ave_layout_26b123, AVE_CODEC_H264, false, 65535, 65535);
+	hevc_reference_set();
 	check_idr_interval(&ave_layout_26b123, AVE_CODEC_HEVC, true, 65535, 65535);
 	check_idr_interval(&ave_layout_9003_78_0, AVE_CODEC_HEVC, false, 65535, 65535);
 	t6050_avc_metadata(1152, 640, 65536);
 	t6050_avc_metadata(1920, 1080, 131072);
 	t6050_avc_metadata(1152, 2048, 262144);
+	stopped_memory();
 	facts();
 #else
 	(void)test_regs;

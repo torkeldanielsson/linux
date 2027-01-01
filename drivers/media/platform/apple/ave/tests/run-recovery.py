@@ -56,6 +56,8 @@ def main():
         code += '#define TEST_AVE_MPLANE 1\n'
     if 'pm_held;' in header:
         code += '#define TEST_AVE_SESSION_PM 1\n'
+    if 'reuse_stopped' in (src / 'ave-layout.h').read_text():
+        code += '#define TEST_AVE_REUSE 1\n'
     code += source(recovery)
     for name in ('AVE_MAX_SLOTS', 'AVE_MAX_REFS', 'AVE_TILE_BUFS',
                  'AVE_ENTROPY_SETS', 'AVE_NEIGHBOUR_SETS', 'AVE_MAX_SESSIONS',
@@ -67,6 +69,7 @@ def main():
         if m:
             code += m[0] + '\n'
     code += source((src / 'ave-regs.h').read_text())
+    code += source((src / 'ave-sizes.h').read_text())
     code += 'struct vb2_v4l2_buffer;\n'
     code += source((src / 'ave-cmp420.h').read_text())
     for name in ('ave_codec', 'ave_buf', 'ave_fw_segment', 'ave_dapf_entry', 'ave_ring', 'ave_fw_state',
@@ -91,7 +94,7 @@ def main():
                      'ave_dart_read_own', 'ave_dart_map_table', 'ave_dart_unmap_table',
                      'ave_dart_check_buf', 'ave_dart_audit_mappings', 'ave_dart_audit',
                      'ave_dart_audit_debugfs', 'ave_fw_idle', 'ave_fw_boot'),
-        'ave-sess.c': ('ave_sess_reply', 'ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_domain_unsafe', 'ave_sess_free_bufs', 'ave_sess_destroy', 'ave_sess_reap'),
+        'ave-sess.c': ('ave_sess_reply', 'ave_mctf_pool_crc', 'ave_mctf_pool_check', 'ave_mctf_pool_return', 'ave_sess_domain_unsafe', 'ave_sess_put_inputs', 'ave_sess_free_bufs', 'ave_sess_stopped_bytes', 'ave_sess_stopped_full', 'ave_sess_quarantine', 'ave_sess_destroy', 'ave_sess_reap'),
         'ave-v4l2.c': ('ave_return_bufs', 'ave_buf_queue', 'ave_session_index',
                        'ave_session_count', 'ave_session_close', 'ave_session_attach',
                        'ave_session_reap_ended', 'ave_session_cycled',
@@ -133,6 +136,10 @@ def main():
             if name == 'ave_fw_needs_data_alias' and not has_data_alias_helper:
                 continue
             if name in reap_first and not has_reap_first:
+                continue
+            # Older drivers keep a fixed number of stopped sessions.
+            if args.ref and name in ('ave_sess_stopped_bytes', 'ave_sess_stopped_full',
+                                     'ave_sess_put_inputs', 'ave_sess_quarantine') and f' {name}(' not in text:
                 continue
             # Older drivers close the session inline in ave_session_end().
             if args.ref and name == 'ave_session_quiesce' and 'ave_session_quiesce(' not in text:
