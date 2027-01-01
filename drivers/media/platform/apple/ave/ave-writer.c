@@ -574,6 +574,23 @@ static void ave_start_put8(u8 *cmd, u32 off, u8 val)
 #define AVE_H264_VUI_TRANSFER_CHAR		0x14	/* u32 */
 #define AVE_H264_VUI_MATRIX_COEFFS		0x18	/* u32 */
 #define AVE_VUI_VIDEO_FORMAT_UNSPECIFIED	5
+/* H.264 SPS VUI fields relative to l->h264_sps_vui (ITU-T H.264 Annex E). */
+#define AVE_H264_SPS_VUI_PRESENT		0x00	/* u8 */
+#define AVE_H264_SPS_VUI_VIDEO_SIGNAL_PRESENT	0x03	/* u8 */
+#define AVE_H264_SPS_VUI_FULL_RANGE		0x08	/* u8 */
+#define AVE_H264_SPS_VUI_COLOUR_DESC_PRESENT	0x09	/* u8 */
+#define AVE_H264_SPS_VUI_COLOUR_PRIMARIES	0x0a	/* u16 */
+#define AVE_H264_SPS_VUI_TRANSFER_CHAR		0x0c	/* u16 */
+#define AVE_H264_SPS_VUI_MATRIX_COEFFS		0x0e	/* u16 */
+#define AVE_H264_SPS_VUI_RESTRICTION		0x20	/* u8 */
+#define AVE_H264_SPS_VUI_MV_OVER_BOUNDARIES	0x21	/* u8 */
+#define AVE_H264_SPS_VUI_MAX_BYTES_DENOM	0x22	/* u8 */
+#define AVE_H264_SPS_VUI_MAX_BITS_DENOM		0x23	/* u8 */
+#define AVE_H264_SPS_VUI_MAX_MV_H		0x24	/* u8 */
+#define AVE_H264_SPS_VUI_MAX_MV_V		0x25	/* u8 */
+#define AVE_H264_SPS_VUI_MAX_REORDER		0x26	/* u8 */
+#define AVE_H264_SPS_VUI_MAX_DEC_BUFFERING	0x27	/* u8 */
+#define AVE_H264_REORDER_DEPTH			2	/* as in the HEVC SPS */
 
 /* HEVC Start constants (H.265 A.3 and 7.4.3.2). */
 #define AVE_6070_HEVC_INPUT_CHROMA_FROM_SPS 16 /* bits [4:2] = 4: use SPS format */
@@ -794,6 +811,34 @@ static u32 ave_hevc_level_idc(u32 level)
 	default:
 		return 0;
 	}
+}
+
+/*
+ * Tell decoders how many pictures the stream reorders. Without it they have to
+ * assume the largest number the level allows (E.2.1) and hold pictures back.
+ */
+static void ave_h264_sps_vui(u8 *vui, const struct ave_params *p)
+{
+	vui[AVE_H264_SPS_VUI_PRESENT] = 1;
+	vui[AVE_H264_SPS_VUI_VIDEO_SIGNAL_PRESENT] = p->vui_color;
+	if (p->vui_color) {
+		vui[AVE_H264_SPS_VUI_FULL_RANGE] = p->vui_full_range;
+		vui[AVE_H264_SPS_VUI_COLOUR_DESC_PRESENT] = 1;
+		put_unaligned_le16(p->vui_primaries,
+				   vui + AVE_H264_SPS_VUI_COLOUR_PRIMARIES);
+		put_unaligned_le16(p->vui_transfer,
+				   vui + AVE_H264_SPS_VUI_TRANSFER_CHAR);
+		put_unaligned_le16(p->vui_matrix,
+				   vui + AVE_H264_SPS_VUI_MATRIX_COEFFS);
+	}
+	vui[AVE_H264_SPS_VUI_RESTRICTION] = 1;
+	vui[AVE_H264_SPS_VUI_MV_OVER_BOUNDARIES] = 1;
+	vui[AVE_H264_SPS_VUI_MAX_BYTES_DENOM] = 0;
+	vui[AVE_H264_SPS_VUI_MAX_BITS_DENOM] = 0;
+	vui[AVE_H264_SPS_VUI_MAX_MV_H] = AVE_H264_VUI_LOG2_MAX_MV;
+	vui[AVE_H264_SPS_VUI_MAX_MV_V] = AVE_H264_VUI_LOG2_MAX_MV;
+	vui[AVE_H264_SPS_VUI_MAX_REORDER] = p->bframes ? AVE_H264_REORDER_DEPTH : 0;
+	vui[AVE_H264_SPS_VUI_MAX_DEC_BUFFERING] = p->refs - 1;
 }
 
 static void ave_start_config(const struct ave_params *p, u8 *cmd,
@@ -1069,6 +1114,12 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 				p->bframes ? AVE_6070_REORDER_DEPTH : 0);
 		ave_start_put32(cmd, l->h264_vui_max_dec_buffering,
 				p->bframes ? AVE_6070_REORDER_REFS : 0);
+		for (unsigned int i = 0; i < ARRAY_SIZE(l->h264_sps_vui); i++) {
+			ave_start_put8(cmd, l->h264_sps_poc_type[i],
+				       p->bframes ? 0 : 2);
+			if (l->h264_sps_vui[i])
+				ave_h264_sps_vui(cmd + l->h264_sps_vui[i], p);
+		}
 		ave_start_put8(cmd, l->h264_crop, crop);
 		ave_start_put32(cmd, l->h264_crop_left, 0);
 		ave_start_put32(cmd, l->h264_crop_right, crop_r);
