@@ -1274,6 +1274,65 @@ static void avd_completion_during_worker(struct kunit *test)
 	cancel_delayed_work_sync(&avd->queue_work);
 }
 
+static unsigned int avd_test_settle_finish;
+
+/* One picture finishes per interrupt, the oldest first. */
+static irqreturn_t avd_test_settle_irq(struct avd_dev *avd)
+{
+	unsigned int i;
+
+	for (i = 0; i < avd_test_settle_finish; i++) {
+		if (avd->frames[i].state == AVD_FRAME_SUBMITTED) {
+			avd_frame_complete(avd, avd->frames[i].tag, 0);
+			break;
+		}
+	}
+	return IRQ_HANDLED;
+}
+
+/* A reset waits for the pictures that the decoder still finishes, and not for one that hangs. */
+static void avd_settle_before_reset(struct kunit *test)
+{
+	static const struct avd_backend_ops backend = {
+		.name = "test",
+		.irq = avd_test_settle_irq,
+	};
+	struct avd_dev *avd = kunit_kzalloc(test, sizeof(*avd), GFP_KERNEL);
+	unsigned int hung, i;
+	ktime_t start;
+	s64 ms;
+
+	KUNIT_ASSERT_NOT_NULL(test, avd);
+	avd->dev = kunit_device_register(test, "avd-settle");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, avd->dev);
+	avd_pm_init(avd, &backend, NULL);
+	KUNIT_ASSERT_EQ(test, avd_queue_init(avd), 0);
+	avd->pm.hw_on = true;
+
+	/* The worker that a finished picture starts must not touch the frames here. */
+	mutex_lock(&avd->queue_mutex);
+	for (hung = 0; hung < 2; hung++) {
+		for (i = 0; i < 4; i++) {
+			avd->frames[i].tag = 0x10 * (i + 1) + i;
+			avd->frames[i].state = AVD_FRAME_SUBMITTED;
+		}
+		avd_test_settle_finish = 4 - hung;
+		start = ktime_get();
+		avd_queue_kunit_settle(avd);
+		ms = ktime_ms_delta(ktime_get(), start);
+		for (i = 0; i < 4; i++)
+			KUNIT_EXPECT_EQ(test, avd->frames[i].state,
+					i < avd_test_settle_finish ? AVD_FRAME_DONE :
+								     AVD_FRAME_SUBMITTED);
+		if (hung)
+			KUNIT_EXPECT_GE(test, ms, 90);
+	}
+	for (i = 0; i < 4; i++)
+		avd->frames[i].state = AVD_FRAME_FREE;
+	mutex_unlock(&avd->queue_mutex);
+	cancel_delayed_work_sync(&avd->queue_work);
+}
+
 static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_slots_and_tags),
 	KUNIT_CASE(avd_tag_wrap),
@@ -1292,6 +1351,7 @@ static struct kunit_case avd_queue_cases[] = {
 	KUNIT_CASE(avd_dst_fence_ww_contention_and_lock_order),
 	KUNIT_CASE(avd_cleanup_serializes_retiring_frame),
 	KUNIT_CASE(avd_completion_during_worker),
+	KUNIT_CASE(avd_settle_before_reset),
 	KUNIT_CASE(avd_apple_submit_validates_fp),
 	KUNIT_CASE(avd_apple_complete_reply_skips_null_ctx),
 	KUNIT_CASE(avd_qfw_vp_done_flag_test),

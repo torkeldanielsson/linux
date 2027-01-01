@@ -278,6 +278,7 @@ static struct avd_ctx *running;
 static unsigned int finishes,raw_finishes,pm_refs;
 static int prepare_result,pm_error,send_result,wake_error;
 static unsigned int wakes,irq_enables;
+static void avd_settle(struct avd_dev *d) { (void)d; }
 static int avd_pm_recover(struct avd_dev *d) { assert(pm_refs);assert(!d->last_recover||jiffies-d->last_recover>=20);wakes++;return wake_error; }
 static int avd_pm_park(struct avd_dev *d) { return avd_pm_recover(d); }
 static void avd_pm_enable_irq(struct avd_dev *d) { (void)d;irq_enables++; }

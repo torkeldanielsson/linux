@@ -25,6 +25,8 @@ PRELUDE = r'''
 #define AVD_RECOVER_GAP_MS 20
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW 60000
+#define AVD_SETTLE_TIME 100
+#define IRQ_HANDLED 1
 #define AVD_QUIRK_NO_RECOVERY_RESET (1U << 5)
 #define msecs_to_jiffies(x) (x)
 #define jiffies_to_msecs(x) ((unsigned int)(x))
@@ -32,6 +34,7 @@ PRELUDE = r'''
 #define time_after(a,b) time_before(b,a)
 #define WARN_ONCE(v,...) (assert(!(v)),false)
 #define WRITE_ONCE(a,b) ((a)=(b))
+#define READ_ONCE(a) (a)
 #define spin_lock_irqsave(l,f) do { (void)(l); (f)=0; } while(0)
 #define spin_unlock_irqrestore(l,f) do { (void)(l); (void)(f); } while(0)
 #define mutex_lock(l) ((void)(l))
@@ -48,6 +51,7 @@ struct avd_backend_ops {
  void (*shutdown)(struct avd_dev *);
  int (*resume)(struct avd_dev *);
  int (*suspend)(struct avd_dev *);
+ irqreturn_t (*irq)(struct avd_dev *);
 };
 struct queue {
  bool (*idle)(struct avd_dev *);
@@ -87,7 +91,17 @@ static int reset_control_reset(void *rstc) {
  (void)rstc;assert(!d.domain||attached==d.empty_domain);assert(!d.pm.hw_on&&!d.pm.irq_enabled);
  resets++;reset_step=++step;assert(!d.domain||block_step<reset_step);return reset_error;
 }
-static void usleep_range(unsigned int lo,unsigned int hi) { assert(lo==5000&&hi==6000); }
+static unsigned int finish,settle_wait;
+static void usleep_range(unsigned int lo,unsigned int hi) {
+ if(lo==500) { assert(hi==1000&&d.pm.hw_on&&!d.pm.dma_parked);jiffies++;settle_wait++;return; }
+ assert(lo==5000&&hi==6000);
+}
+/* Each picture that isn't stuck takes 8 ms. */
+static irqreturn_t finish_one(struct avd_dev *avd) {
+ for(unsigned int i=1;finish&&!(settle_wait%8)&&i<AVD_MAX_FRAMES;i++)
+  if(avd->frames[i].state==AVD_FRAME_SUBMITTED){avd->frames[i].state=AVD_FRAME_DONE;finish--;break;}
+ return IRQ_HANDLED;
+}
 static void msleep(unsigned int ms) { assert(ms==20);jiffies+=ms; }
 static void shutdown_backend(struct avd_dev *avd)
 {
@@ -111,7 +125,7 @@ static void avd_pm_perf_suspend(struct avd_dev *avd) {
 '''
 
 MAIN = r'''
-static const struct avd_backend_ops backend={.shutdown=shutdown_backend};
+static const struct avd_backend_ops backend={.shutdown=shutdown_backend,.irq=finish_one};
 static const struct avd_variant no_recovery_reset = { .quirks = AVD_QUIRK_NO_RECOVERY_RESET };
 static const struct queue queue={.idle=idle,.resubmit=resubmit};
 static int domain_token,empty_token;
@@ -120,6 +134,7 @@ static void init(void) {
  .pm={.dart_active=true,.irq_enabled=true,.hw_on=true,.irq=1,.queue=&queue}};
  attached=d.domain;reset_error=boot_error=attach_error=0;
  resets=boots=attaches=detaches=shutdowns=resubmits=drains=irq_opens=irq_closes=perf_suspends=step=0;
+ finish=settle_wait=0;
 }
 static int refuse_suspend(struct avd_dev *avd)
 {
@@ -202,7 +217,18 @@ int main(void) {
  jiffies=d.rest_until;assert(!avd_pm_recover(&d));assert(resets==3&&!d.pm.dma_parked&&perf_suspends==5);
  init();attach_error=-EIO;assert(avd_pm_recover(&d)==-EIO);assert(!resets&&!boots&&!detaches&&perf_suspends==1);
  init();d.pm.dart_active=false;assert(avd_pm_park(&d)==-EHOSTDOWN);assert(!shutdowns&&!resets&&!attaches&&perf_suspends==1);
- puts("PASS: production recovery/PM: park before reset, no-reset variant stays parked, failed reset/boot stays blocked, budget rests, parked resume never boots, expiry recovery");
+ /* One picture hangs: the three others finish and are kept, then the reset comes. */
+ init();
+ for (unsigned int i=0;i<4;i++)
+  d.frames[i].state=AVD_FRAME_SUBMITTED;
+ finish=3;avd_reset_queue(&d,-ETIMEDOUT);
+ assert(resets==1&&settle_wait>=24+99&&settle_wait<=24+101);
+ assert(d.frames[0].status==-ETIMEDOUT);
+ for (unsigned int i=1;i<4;i++)
+  assert(d.frames[i].state==AVD_FRAME_DONE&&!d.frames[i].status);
+ /* Nothing in the decoder: nothing to wait for. */
+ init();avd_reset_queue(&d,-EIO);assert(resets==1&&!settle_wait);
+ puts("PASS: production recovery/PM: pictures finish before a reset, park before reset, no-reset variant stays parked, failed reset/boot stays blocked, budget rests, parked resume never boots, expiry recovery");
 }
 '''
 
@@ -217,9 +243,9 @@ def main():
         for n in ['avd-pm.c', 'avd-queue.c']))
     code = out / 'recovery.c'
     code.write_text(PRELUDE + ''.join(function(pm, n) for n in [
-        'avd_pm_enable_irq', 'avd_pm_disable_irq', 'avd_pm_park', 'avd_pm_recover',
+        'avd_pm_enable_irq', 'avd_pm_disable_irq', 'avd_pm_irq', 'avd_pm_park', 'avd_pm_recover',
         'avd_pm_power_on', 'avd_pm_power_off']) +
-        function(queue, 'avd_reset_queue') + MAIN)
+        ''.join(function(queue, n) for n in ['avd_submitted', 'avd_settle', 'avd_reset_queue']) + MAIN)
     exe = out / 'recovery-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra',
                     '-Werror', '-fsanitize=address,undefined', '-g', str(code),

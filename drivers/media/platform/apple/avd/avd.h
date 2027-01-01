@@ -671,6 +671,7 @@ bool avd_qfw_has_vp_done(const struct avd_dev *avd);
 int avd_qfw_kunit_submit_flags(struct avd_dev *avd, struct avd_frame *f,
 			       bool qfw_vp_done, u32 *flags_out);
 void avd_queue_kunit_retire_vp(struct avd_dev *avd);
+void avd_queue_kunit_settle(struct avd_dev *avd);
 #endif
 unsigned int avd_qfw_picture_banks(const struct avd_dev *avd, unsigned int codec);
 int avd_backend_select(struct avd_dev *avd);

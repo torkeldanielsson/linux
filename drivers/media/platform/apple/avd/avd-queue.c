@@ -22,6 +22,8 @@
 #define AVD_STORM_MAX 2
 #define AVD_STORM_WINDOW msecs_to_jiffies(60000)
 #define AVD_RETRY_DELAY msecs_to_jiffies(1)
+/* The largest pictures take 90 ms: one that takes longer than this isn't worked on. */
+#define AVD_SETTLE_TIME msecs_to_jiffies(100)
 #define AVD_PROGRAM_SIZE SZ_2M
 
 /* PM test fixtures use backends without a transport. */
@@ -319,6 +321,39 @@ static void avd_retire(struct avd_dev *avd)
 	} while (progress);
 }
 
+static unsigned int avd_submitted(struct avd_dev *avd)
+{
+	unsigned int i, n = 0;
+	unsigned long flags;
+
+	spin_lock_irqsave(&avd->queue_lock, flags);
+	for (i = 0; i < AVD_MAX_FRAMES; i++)
+		n += avd->frames[i].state == AVD_FRAME_SUBMITTED;
+	spin_unlock_irqrestore(&avd->queue_lock, flags);
+	return n;
+}
+
+/*
+ * One picture can hang while the decoder still works on others. Taking its
+ * memory away and resetting it then can stop the whole machine at the next
+ * access to its DART. Wait until the others are finished, or until nothing has
+ * finished for AVD_SETTLE_TIME. Caller holds queue_mutex, so no new ones come.
+ */
+static void avd_settle(struct avd_dev *avd)
+{
+	unsigned int left = avd_submitted(avd), now_left;
+	unsigned long end = jiffies + AVD_SETTLE_TIME;
+
+	while (left && time_before(jiffies, end)) {
+		usleep_range(500, 1000);
+		avd_pm_irq(avd, READ_ONCE(avd->pm.irq_gen));
+		now_left = avd_submitted(avd);
+		if (now_left != left)
+			end = jiffies + AVD_SETTLE_TIME;
+		left = now_left;
+	}
+}
+
 /* A reset invalidates every firmware-owned slot, including other clients. */
 static void avd_reset_queue(struct avd_dev *avd, int status)
 {
@@ -343,6 +378,7 @@ static void avd_reset_queue(struct avd_dev *avd, int status)
 			avd->storm_start = jiffies;
 			avd->storm_count = 0;
 		}
+		avd_settle(avd);
 		if (++avd->storm_count > AVD_STORM_MAX) {
 			ret = avd_pm_park(avd);
 			if (!ret) {
@@ -1118,6 +1154,11 @@ void avd_queue_cleanup(struct avd_dev *avd)
 void avd_queue_kunit_retire_vp(struct avd_dev *avd)
 {
 	avd_retire_vp(avd);
+}
+
+void avd_queue_kunit_settle(struct avd_dev *avd)
+{
+	avd_settle(avd);
 }
 #endif
 
