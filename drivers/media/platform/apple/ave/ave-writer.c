@@ -1145,6 +1145,8 @@ static void ave_start_config(const struct ave_params *p, u8 *cmd,
 	ave_start_put32(cmd, l->hevc_pad,
 			1 | (p->cw > p->width ? BIT(16) | BIT(18) : 0) |
 				(p->ch > p->height ? BIT(17) | BIT(19) : 0));
+	for (unsigned int i = 0; i < ARRAY_SIZE(l->hevc_tier); i++)
+		ave_start_put32(cmd, l->hevc_tier[i], p->high_tier ? 2 : 1);
 	ave_start_put32(cmd, l->hevc_profile_a, p->profile);
 	ave_start_put32(cmd, l->hevc_profile_b, p->profile);
 	if (fw->kind == AVE_LAYOUT_6070) {

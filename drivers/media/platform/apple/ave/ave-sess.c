@@ -54,6 +54,7 @@ struct ave_level {
 	u32 max_fs;
 	u64 max_rate;
 	u32 max_kbps;
+	u32 high_tier_kbps;
 };
 
 /* H.264 Table A-1, in V4L2 menu order (1, 1b, 1.1 ... 5.2); macroblocks. */
@@ -69,31 +70,41 @@ static const struct ave_level ave_h264_levels[] = {
 	{ 36864, 2073600, 240000 },
 };
 
-/* HEVC Table A-8 (Main tier), in V4L2 menu order (1, 2, 2.1 ... 5.1, 5.2 ... 6.2); samples. */
+/* HEVC Tables A-8 and A-9, in V4L2 menu order (1, 2, 2.1 ... 6.2); samples. */
 static const struct ave_level ave_hevc_levels[] = {
-	{ 36864, 552960, 128 },		  { 122880, 3686400, 1500 },
-	{ 245760, 7372800, 3000 },	  { 552960, 16588800, 6000 },
-	{ 983040, 33177600, 10000 },	  { 2228224, 66846720, 12000 },
-	{ 2228224, 133693440, 20000 },	  { 8912896, 267386880, 25000 },
-	{ 8912896, 534773760, 40000 },
-	/* Levels 5.2 to 6.2: only on variants with hevc_8k. */
-	{ 8912896, 1069547520, 60000 },	  { 35651584, 1069547520, 60000 },
-	{ 35651584, 2139095040, 120000 }, { 35651584, 4278190080ULL, 240000 },
+	{ 36864, 552960, 128 },
+	{ 122880, 3686400, 1500 },
+	{ 245760, 7372800, 3000 },
+	{ 552960, 16588800, 6000 },
+	{ 983040, 33177600, 10000 },
+	{ 2228224, 66846720, 12000, 30000 },
+	{ 2228224, 133693440, 20000, 50000 },
+	{ 8912896, 267386880, 25000, 100000 },
+	{ 8912896, 534773760, 40000, 160000 },
+	{ 8912896, 1069547520, 60000, 240000 },
+	{ 35651584, 1069547520, 60000, 240000 },
+	{ 35651584, 2139095040, 120000, 480000 },
+	{ 35651584, 4278190080ULL, 240000, 800000 },
 };
 
-#define AVE_HEVC_DEFAULT_LEVELS 9
+/* Up to level 5.1, or 5.2 where the layout has the tier; 6 and up are for 8K. */
+#define AVE_HEVC_DEFAULT_LEVELS	9
+#define AVE_HEVC_TIER_LEVELS	10
 
 /*
  * The lowest level that fits the picture, rate and bit rate, or the
  * requested one if that is higher. Returned as the firmware's 1-based enum.
+ * HEVC goes to the High tier when no Main tier level allows the bit rate.
  */
-static int ave_pick_level(const struct ave_params *p, u32 requested, bool hevc_8k)
+static int ave_pick_level(struct ave_params *p, u32 requested, bool hevc_8k,
+			  bool high_tier)
 {
 	bool hevc = p->codec == AVE_CODEC_HEVC;
 	const struct ave_level *t = hevc ? ave_hevc_levels : ave_h264_levels;
-	unsigned int n = hevc ? (hevc_8k ? ARRAY_SIZE(ave_hevc_levels) :
-					   AVE_HEVC_DEFAULT_LEVELS) :
-				ARRAY_SIZE(ave_h264_levels);
+	bool tiers = hevc && high_tier;
+	unsigned int n = !hevc ? ARRAY_SIZE(ave_h264_levels) :
+			 hevc_8k ? ARRAY_SIZE(ave_hevc_levels) :
+			 tiers ? AVE_HEVC_TIER_LEVELS : AVE_HEVC_DEFAULT_LEVELS;
 	u64 size = hevc ? (u64)p->cw * p->ch : p->mbs;
 	u64 side = hevc ? max(p->cw, p->ch) : max(p->cw, p->ch) / 16;
 	u32 kbps = DIV_ROUND_UP_ULL(p->bitrate, 1000);
@@ -103,14 +114,17 @@ static int ave_pick_level(const struct ave_params *p, u32 requested, bool hevc_8
 		return -EINVAL;
 	rate = DIV_ROUND_UP_ULL(size * p->fps_num, p->fps_den);
 
-	for (unsigned int i = 0; i < n; i++) {
-		u32 max_kbps = t[i].max_kbps;
+	for (unsigned int i = 0; i < (tiers ? 2 * n : n); i++) {
+		const struct ave_level *l = &t[i % n];
+		u32 max_kbps = i < n ? l->max_kbps : l->high_tier_kbps;
 
 		if (p->high)
 			max_kbps += max_kbps / 4;
-		if (size <= t[i].max_fs && side * side <= 8ULL * t[i].max_fs &&
-		    rate <= t[i].max_rate && kbps <= max_kbps)
-			return max(i, requested) + 1;
+		if (size <= l->max_fs && side * side <= 8ULL * l->max_fs &&
+		    rate <= l->max_rate && kbps <= max_kbps) {
+			p->high_tier = i >= n;
+			return max(i % n, requested) + 1;
+		}
 	}
 	return -EINVAL;
 }
@@ -420,7 +434,8 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 
 	level = ave_pick_level(p, p->codec == AVE_CODEC_H264 ? ctx->h264_level :
 							       ctx->hevc_level,
-			       ave_hevc_8k_supported(ctx->ave));
+			       ave_hevc_8k_supported(ctx->ave),
+			       layout->start[1].hevc_tier[0]);
 	if (level < 0)
 		return level;
 	p->level = level;
@@ -2736,23 +2751,23 @@ static void ave_sess_level_and_fps_guard_test(struct kunit *test)
 	struct ave_params out = {};
 
 	/* Out-of-range requested level index must be rejected. */
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_h264_levels), false),
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_h264_levels), false, false),
 			-EINVAL);
 	p.codec = AVE_CODEC_HEVC;
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, AVE_HEVC_DEFAULT_LEVELS, false),
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, AVE_HEVC_DEFAULT_LEVELS, false, false),
 			-EINVAL);
 
 	/* Zero fps_den or fps_num must fail with -EINVAL (no div-by-zero). */
 	p.fps_den = 0;
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false, false), -EINVAL);
 	p.fps_den = 1;
 	p.fps_num = 0;
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false, false), -EINVAL);
 
 	/* Valid params select a level within 1..ARRAY_SIZE. */
 	p.fps_num = 30;
-	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0, false), 0);
-	KUNIT_EXPECT_LE(test, ave_pick_level(&p, 0, false),
+	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0, false, false), 0);
+	KUNIT_EXPECT_LE(test, ave_pick_level(&p, 0, false, false),
 			AVE_HEVC_DEFAULT_LEVELS);
 
 	/* 8K needs a level above 5.1, which only hevc_8k variants have. */
@@ -2760,10 +2775,29 @@ static void ave_sess_level_and_fps_guard_test(struct kunit *test)
 	p.height = 4320;
 	p.cw = 7680;
 	p.ch = 4320;
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false), -EINVAL);
-	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0, true), AVE_HEVC_DEFAULT_LEVELS);
-	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_hevc_levels), true),
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false, false), -EINVAL);
+	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0, true, false), AVE_HEVC_DEFAULT_LEVELS);
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, ARRAY_SIZE(ave_hevc_levels), true, false),
 			-EINVAL);
+
+	/* Above 40 Mbit/s: level 5.2, then the High tier, where there is one. */
+	p.width = 3840;
+	p.height = 2160;
+	p.cw = 3840;
+	p.ch = 2160;
+	p.bitrate = 60000000;
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false, false), -EINVAL);
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false, true),
+			AVE_HEVC_TIER_LEVELS);
+	KUNIT_EXPECT_FALSE(test, p.high_tier);
+	p.bitrate = 100000000;
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false, true), 8);
+	KUNIT_EXPECT_TRUE(test, p.high_tier);
+	p.bitrate = 240000001;
+	KUNIT_EXPECT_EQ(test, ave_pick_level(&p, 0, false, true), -EINVAL);
+	p.bitrate = 8000000;
+	KUNIT_EXPECT_GT(test, ave_pick_level(&p, 0, false, true), 0);
+	KUNIT_EXPECT_FALSE(test, p.high_tier);
 
 	/* ave_sess_params() must reject zero timeperframe numerator/denominator. */
 	ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);

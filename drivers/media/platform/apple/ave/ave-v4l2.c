@@ -832,6 +832,8 @@ static int ave_init_ctrls(struct ave_ctx *ctx)
 	v4l2_ctrl_new_std_menu(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
 			       ave_hevc_8k_supported(ctx->ave) ?
 				       V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2 :
+			       ctx->ave->layout && ctx->ave->layout->start[1].hevc_tier[0] ?
+				       V4L2_MPEG_VIDEO_HEVC_LEVEL_5_2 :
 				       V4L2_MPEG_VIDEO_HEVC_LEVEL_5_1, 0,
 			       V4L2_MPEG_VIDEO_HEVC_LEVEL_1);
 	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP, 0, 51, 1, 0);

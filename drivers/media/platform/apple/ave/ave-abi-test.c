@@ -3312,6 +3312,31 @@ static void ave_h264_vui_restriction(struct kunit *test)
 	}
 }
 
+static void ave_hevc_high_tier(struct kunit *test)
+{
+	const struct ave_fw_layout *fw = &ave_layout_26a428;
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct ave_session *sess = kunit_kzalloc(test, sizeof(*sess), GFP_KERNEL);
+	size_t len = fw->bytes[1][AVE_IMAGE_START];
+	u8 *cmd = kunit_kzalloc(test, len, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, sess);
+	KUNIT_ASSERT_NOT_NULL(test, cmd);
+	ave->layout = fw;
+	ctx->ave = ave;
+	ctx->sess = sess;
+	ave_test_session(sess, AVE_CODEC_HEVC, 3840, 2160, true);
+	for (unsigned int high = 0; high < 2; high++) {
+		sess->p.high_tier = high;
+		KUNIT_ASSERT_EQ(test, ave_build_start(ctx, cmd, len), 0);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x3a34), 1 + high);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(cmd + 0x6504), 1 + high);
+	}
+}
+
 static void ave_hevc_vui_colorimetry(struct kunit *test)
 {
 	static const struct ave_fw_layout * const layouts[] = {
@@ -3752,6 +3777,7 @@ static struct kunit_case ave_abi_cases[] = {
 	KUNIT_CASE(ave_9003_byte_equality), KUNIT_CASE(ave_9003_hevc_main10),
 	KUNIT_CASE(ave_26a428_hevc_main10), KUNIT_CASE(ave_6070_hevc_main10),
 	KUNIT_CASE(ave_h264_vui_restriction),
+	KUNIT_CASE(ave_hevc_high_tier),
 	KUNIT_CASE(ave_hevc_vui_colorimetry),
 	KUNIT_CASE(ave_6070_h264_vui_colorimetry),
 	KUNIT_CASE(ave_9003_speed),	    KUNIT_CASE(ave_cq_table),

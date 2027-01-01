@@ -245,6 +245,7 @@ struct ave_start_layout {
 	u32 hevc_rc_9604;
 	u32 hevc_rc_9608;
 	u32 hevc_rc_960c;
+	u32 hevc_tier[2]; /* 1 Main, 2 High; in the VPS and the SPS */
 	u32 hevc_profile_a;
 	u32 hevc_compat_a;
 	u32 hevc_8bit_a;

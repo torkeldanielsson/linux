@@ -318,6 +318,7 @@ const struct ave_fw_layout ave_layout_9003_78_0 = {
 			.hevc_rc_9604 = 0x9dec, \
 			.hevc_rc_9608 = 0x9df0, \
 			.hevc_rc_960c = 0x9df4, \
+			.hevc_tier = { 0x3a34, 0x6504 }, \
 			.hevc_profile_a = 0x3a38, \
 			.hevc_compat_a = 0x3a3d, \
 			.hevc_8bit_a = 0x3a62, \
