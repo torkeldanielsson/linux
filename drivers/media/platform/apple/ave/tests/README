@@ -53,6 +53,9 @@ command-referenced mapping before the control-off marker AND simulated shared
 DART/VENC power loss. A failed stop and CTRL=0 with retained BOOT_ARG must not
 reclaim it. Allocator failures and ordinary import/map/release are covered too.
 
+A stream whose input pauses gets one Complete, and its answer is awaited
+before the lock is released; without an answer the stream fails.
+
 The apple-ave-recovery KUnit suite tests the actual sliding-window helper at
 expiry boundaries, with staggered attempts and across jiffies wrap. Run with
 ../.kunitconfig using tools/testing/kunit/kunit.py. The existing
