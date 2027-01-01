@@ -505,7 +505,7 @@ static void avd_queue_worker(struct work_struct *work)
 
 		/* An error the firmware can't tie to a frame makes all of them due at once. */
 		if (t && t->state == AVD_FRAME_SUBMITTED && f->state == AVD_FRAME_SUBMITTED &&
-		    f->deadline == t->deadline)
+		    (f == t || f->reset_due))
 			f->hw_failed = true;
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);

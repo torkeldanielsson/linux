@@ -37,6 +37,7 @@ static inline int avd_slot_reserve(struct avd_frame *f, struct avd_ctx *ctx,
 	f->dep = AVD_DEP_NONE;
 	f->status = 0;
 	f->hw_failed = false;
+	f->reset_due = false;
 	f->vp_done = false;
 	f->vp_retired = false;
 	f->skip_vp_done = false;
@@ -85,7 +86,8 @@ static inline bool avd_slot_first(const struct avd_frame *pool,
 static inline bool avd_slot_expired(const struct avd_frame *f, unsigned long now)
 {
 	return (f->state == AVD_FRAME_SUBMITTED ||
-		f->state == AVD_FRAME_RESERVED) && time_after_eq(now, f->deadline);
+		f->state == AVD_FRAME_RESERVED) &&
+	       (f->reset_due || time_after_eq(now, f->deadline));
 }
 
 /* Of two overdue frames, the one to blame: one the decoder has, then the one due first. */

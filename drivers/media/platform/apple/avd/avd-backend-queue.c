@@ -296,23 +296,20 @@ static unsigned int avd_qfw_max_inflight(struct avd_dev *avd)
 
 /*
  * ABI: any fatal word or I/O status needs a whole-queue reset. @culprit is the
- * frame the decoder failed on, or NULL if the firmware doesn't tell. The
- * watchdog blames the frame due first, so that one is due just before the
- * others that the reset cuts off.
+ * frame the decoder failed on, or NULL if the firmware doesn't tell.
  */
 static void avd_qfw_fail_all(struct avd_dev *avd, const struct avd_frame *culprit)
 {
-	unsigned long flags, now;
+	unsigned long flags;
 	unsigned int i;
 
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	avd->qfw->failed = true;
-	now = jiffies;
 	for (i = 0; i < AVD_MAX_FRAMES; i++) {
 		struct avd_frame *f = &avd->frames[i];
 
-		if (f->state == AVD_FRAME_SUBMITTED)
-			f->deadline = f == culprit ? now - 1 : now;
+		if (f->state == AVD_FRAME_SUBMITTED && (!culprit || f == culprit))
+			f->reset_due = true;
 	}
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
@@ -376,7 +373,7 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 	u32 codec = f->cmd[0], vp = 0, kick, cont, mask, extra = f->cmd[1];
 	u32 *words = f->prog->cpu;
 	void __iomem *d = avd_qfw_desc(q, f->idx);
-	unsigned long flags, now;
+	unsigned long flags;
 	unsigned int i;
 	bool failed;
 	int ret;
@@ -463,15 +460,7 @@ static int avd_qfw_submit(struct avd_dev *avd, struct avd_frame *f)
 	if (ret) {
 		dev_err_ratelimited(avd->dev, "queue: program stream failed: %d\n", ret);
 		/* The descriptor is already posted: only a reset releases it. */
-		spin_lock_irqsave(&avd->queue_lock, flags);
-		q->failed = true;
-		now = jiffies;
-		f->deadline = now;
-		for (i = 0; i < AVD_MAX_FRAMES; i++)
-			if (avd->frames[i].state == AVD_FRAME_SUBMITTED)
-				avd->frames[i].deadline = now;
-		spin_unlock_irqrestore(&avd->queue_lock, flags);
-		mod_delayed_work(system_dfl_wq, &avd->queue_work, 0);
+		avd_qfw_fail_all(avd, NULL);
 	}
 	return 0;
 }
@@ -798,8 +787,9 @@ static void avd_qfw_kunit_fatal_irq_stops_completions(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, mb.read, 2U);
 	KUNIT_EXPECT_EQ(test, avd->frames[0].state, AVD_FRAME_SUBMITTED);
 	KUNIT_EXPECT_EQ(test, avd->frames[1].state, AVD_FRAME_SUBMITTED);
-	KUNIT_EXPECT_TRUE(test, time_after_eq(jiffies, avd->frames[0].deadline));
-	KUNIT_EXPECT_TRUE(test, time_after_eq(jiffies, avd->frames[1].deadline));
+	KUNIT_EXPECT_TRUE(test, avd->frames[0].reset_due);
+	KUNIT_EXPECT_TRUE(test, avd->frames[1].reset_due);
+	KUNIT_EXPECT_EQ(test, avd->frames[0].deadline, future);
 	KUNIT_EXPECT_EQ(test, readl(d1 + D_STATE), AVDQ_STATE_COMPLETE);
 
 	/* A follow-up IRQ before firmware reset must also refuse completions. */
@@ -813,8 +803,8 @@ static void avd_qfw_kunit_fatal_irq_stops_completions(struct kunit *test)
 	/* Rebooting clears q->failed; status > 1 also stops trailing completions. */
 	avd_qfw_prepare_boot(avd);
 	KUNIT_EXPECT_FALSE(test, q->failed);
-	avd->frames[0].deadline = future;
-	avd->frames[1].deadline = future;
+	avd->frames[0].reset_due = false;
+	avd->frames[1].reset_due = false;
 	writel(AVDQ_STATE_COMPLETE, d0 + D_STATE);
 	writel(2, d0 + D_STATUS);
 	writel(0x10, d0 + D_CTAG);
@@ -831,10 +821,13 @@ static void avd_qfw_kunit_fatal_irq_stops_completions(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, readl(d1 + D_STATE), AVDQ_STATE_COMPLETE);
 
 	/* All unfinished frames get status 2: the first one is not to blame. */
-	KUNIT_EXPECT_EQ(test, avd->frames[0].deadline, avd->frames[1].deadline);
+	KUNIT_EXPECT_TRUE(test, avd->frames[0].reset_due);
+	KUNIT_EXPECT_TRUE(test, avd->frames[1].reset_due);
 
-	/* Status 3 names the frame, here the younger one: it is due first. */
+	/* Status 3 names the frame, here the younger one: the reset is due to it alone. */
 	avd_qfw_prepare_boot(avd);
+	avd->frames[0].reset_due = false;
+	avd->frames[1].reset_due = false;
 	writel(AVDQ_STATE_COMPLETE, d1 + D_STATE);
 	writel(AVDQ_STATUS_DECODE, d1 + D_STATUS);
 	writel(0x21, d1 + D_CTAG);
@@ -844,9 +837,9 @@ static void avd_qfw_kunit_fatal_irq_stops_completions(struct kunit *test)
 	mb.count = 2;
 	KUNIT_EXPECT_EQ(test, avd_qfw_irq(avd), IRQ_HANDLED);
 	KUNIT_EXPECT_TRUE(test, q->failed);
-	KUNIT_EXPECT_TRUE(test, time_before(avd->frames[1].deadline,
-					    avd->frames[0].deadline));
-	KUNIT_EXPECT_TRUE(test, time_after_eq(jiffies, avd->frames[0].deadline));
+	KUNIT_EXPECT_FALSE(test, avd->frames[0].reset_due);
+	KUNIT_EXPECT_TRUE(test, avd->frames[1].reset_due);
+	KUNIT_EXPECT_EQ(test, avd->frames[0].deadline, future);
 
 	/* Stale completion with mismatched tag must not clear D_STATE. */
 	avd_qfw_prepare_boot(avd);
@@ -940,10 +933,10 @@ static void avd_qfw_kunit_stream_error_latches_and_bounds(struct kunit *test)
 	f1->state = AVD_FRAME_RESERVED;
 	f1->deadline = future;
 
-	/* First frame was doorbelled -> returns 0, latches failed, expires deadline. */
+	/* First frame was doorbelled -> returns 0, latches failed, wants a reset. */
 	KUNIT_EXPECT_EQ(test, avd_qfw_submit(avd, f0), 0);
 	KUNIT_EXPECT_TRUE(test, q->failed);
-	KUNIT_EXPECT_TRUE(test, time_after_eq(jiffies, f0->deadline));
+	KUNIT_EXPECT_TRUE(test, f0->reset_due);
 
 	/* Second frame must immediately fail with -EBUSY without ringing doorbell. */
 	writel(0, avd->mbox + AVD_REG_MBOX0_SEND);

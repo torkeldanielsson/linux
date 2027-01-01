@@ -92,7 +92,7 @@ struct avd_qfw;
 struct avd_buf { void *cpu; dma_addr_t addr; size_t size; };
 struct avd_frame { unsigned int idx; struct avd_buf *prog; size_t prog_words;
                    dma_addr_t fifo_iova; u32 cmd[24], tag; unsigned long deadline; int state,status;
-                   bool skip_vp_done; struct avd_ctx *ctx; };
+                   bool reset_due,skip_vp_done; struct avd_ctx *ctx; };
 struct avd_segment { u32 instructions[AVD_MAX_INST]; size_t num; };
 struct avd_job { struct avd_segment *segments; unsigned int num, codec; size_t max, cap; bool overflow; };
 struct avd_dev;
@@ -402,7 +402,7 @@ int main(int argc, char **argv)
  messages[0]=0x54530010;msg_count=1;msg_read=0;
  assert(avd_qfw_irq(&dev)==IRQ_HANDLED);
  assert(!completed&&reset_requested&&dev.frames[0].state==AVD_FRAME_SUBMITTED);
- assert(dev.frames[0].deadline==jiffies);
+ assert(dev.frames[0].reset_due);
  /* Model an expired queue until the next firmware boot check. */
  assert(q.failed && !dev.queue_lock && reports==1);
  assert(readl(desc+D_STATE)==AVDQ_STATE_COMPLETE);
@@ -420,13 +420,16 @@ int main(int argc, char **argv)
  assert(avd_qfw_check(&dev) && !q.failed && !dev.queue_lock);
  for(unsigned int kind=0;kind<2;kind++) {
   dev.frames[0].deadline=dev.frames[1].deadline=jiffies+50;
+  dev.frames[0].reset_due=dev.frames[1].reset_due=false;
   /* A fatal mailbox indication or a firmware I/O error followed by one normal completion. */
   messages[0]=kind?AVDQ_NOTIFY|0x10:0;
   messages[1]=AVDQ_NOTIFY|0x11;msg_count=2;msg_read=0;
   assert(avd_qfw_irq(&dev)==IRQ_HANDLED);
   assert(msg_read==2 && !completed && !dev.queue_lock && q.failed);
   assert(reset_requested==++pending_resets && reports==1+kind);
-  assert(dev.frames[0].deadline==jiffies && dev.frames[1].deadline==jiffies);
+  /* Both wait for the reset, but the decoder may go on with them until their deadlines. */
+  assert(dev.frames[0].reset_due && dev.frames[1].reset_due);
+  assert(dev.frames[0].deadline==jiffies+50 && dev.frames[1].deadline==jiffies+50);
   assert(readl(desc+D_STATE)==AVDQ_STATE_COMPLETE);
   assert(readl(desc+64+D_STATE)==AVDQ_STATE_COMPLETE);
   assert(dev.frames[0].state==AVD_FRAME_SUBMITTED && dev.frames[1].state==AVD_FRAME_SUBMITTED);
@@ -1105,8 +1108,9 @@ static unsigned int reports;
 #define dev_err_ratelimited(d,fmt,...) do { (void)(d); if(!strcmp((fmt),"queue: fatal completion, reset requested\n")) { assert(reset_requested && !avd->queue_lock); reports++; } } while (0)
 '''
     code.write_text(PRELUDE + helpers + inst + h264 + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_alloc_bufs') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_drop_bank_slices') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_release_bank') + function((ROOT / 'avd-h264.c').read_text(), 'avd_h264_pick_bank') + builder + wire + regs + config + report_check +
-                    function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_stream') + function(qfw, 'avd_qfw_submit') +
-                    function(qfw, 'avd_qfw_fail_all') + function(qfw, 'avd_qfw_irq') + MAIN)
+                    function(qfw, 'avd_qfw_check') + function(qfw, 'avd_qfw_stream') +
+                    function(qfw, 'avd_qfw_fail_all') +
+                    function(qfw, 'avd_qfw_submit') + function(qfw, 'avd_qfw_irq') + MAIN)
     exe = out / 'program-test'
     subprocess.run([os.environ.get('CC', 'cc'), '-std=gnu11', '-Wall', '-Wextra',
                     '-Werror', '-Wno-sign-compare', '-Wno-unused-function',
