@@ -301,6 +301,12 @@ struct avd_variant {
 	u32 submit_queue_status_offset;
 	unsigned int quirks;
 	/*
+	 * Codecs whose VP is at rest once it reported a decode error, bit n for
+	 * codec n. Only where it was measured: if a VP works on, the reset that
+	 * follows can stop the whole machine.
+	 */
+	unsigned int error_stops_vp;
+	/*
 	 * The Interchange (AX12, AX03) tile and metadata sizes in fill_ix_comp()
 	 * were measured on this decoder. Other decoders do not offer the formats
 	 * until a capture there confirms the layout.

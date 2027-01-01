@@ -85,6 +85,7 @@ struct avd_qfw {
 	bool stop;		/* after a stop it tells which slots aren't done */
 	bool usable;		/* last boot found a matching ABI 2 image */
 	bool failed;		/* fatal error seen; hold off until reset */
+	u32 at_rest;		/* slots that failed and whose VP stopped there */
 };
 
 static bool avd_qfw_pool_valid(const u32 *pool, u32 limit, u32 codecs)
@@ -216,6 +217,7 @@ static bool avd_qfw_check(struct avd_dev *avd)
 		info[i] = readl(q->sram + AVDQ_INFO + 4 * i);
 	spin_lock_irqsave(&avd->queue_lock, flags);
 	q->failed = false;
+	q->at_rest = 0;
 	spin_unlock_irqrestore(&avd->queue_lock, flags);
 	q->usable = false;
 	q->vp_done = false;
@@ -292,6 +294,7 @@ static int avd_qfw_boot(struct avd_dev *avd)
 	if (avd->qfw) {
 		spin_lock_irqsave(&avd->queue_lock, flags);
 		avd->qfw->failed = false;
+		avd->qfw->at_rest = 0;
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
 	}
 	/* AP -> CM3 doorbells use mailbox 0; completions stay on mailbox 1. */
@@ -355,7 +358,7 @@ static bool avd_qfw_stop(struct avd_dev *avd, u32 *busy)
 	writel(1, q->sram + AVDQ_STOP_REQUEST);
 	if (!readl(q->sram + AVDQ_STOP_STOPPED))
 		return false;
-	*busy = readl(q->sram + AVDQ_STOP_BUSY);
+	*busy = readl(q->sram + AVDQ_STOP_BUSY) & ~READ_ONCE(q->at_rest);
 	return true;
 }
 
@@ -581,6 +584,9 @@ static irqreturn_t avd_qfw_irq(struct avd_dev *avd)
 		match = f->state == AVD_FRAME_SUBMITTED && ctag == f->tag;
 		if (match && status <= 1)
 			writel(0, d + D_STATE);
+		if (match && status == AVDQ_STATUS_DECODE &&
+		    avd->variant->error_stops_vp & BIT(f->cmd[0]))
+			q->at_rest |= BIT(idx);
 		/* A second VP reported an error: blame only the first. */
 		if (match && q->failed && status == AVDQ_STATUS_DECODE)
 			avd_qfw_limit(f);
@@ -647,6 +653,7 @@ void avd_qfw_prepare_boot(struct avd_dev *avd)
 	if (avd->qfw) {
 		spin_lock_irqsave(&avd->queue_lock, flags);
 		avd->qfw->failed = false;
+		avd->qfw->at_rest = 0;
 		spin_unlock_irqrestore(&avd->queue_lock, flags);
 		writel(0, avd->qfw->sram + AVDQ_INFO);
 	}
@@ -986,6 +993,47 @@ static void avd_qfw_kunit_stop(struct kunit *test)
 	avd_qfw_kunit_cur_mbox = NULL;
 }
 
+/* Only where a codec's VP stops at an error is a failed frame over at once. */
+static void avd_qfw_kunit_failed_vp_at_rest(struct kunit *test)
+{
+	struct avd_dev *avd = avd_qfw_kunit_alloc(test);
+	struct avd_variant variant = *avd->variant;
+	struct avd_frame *f = &avd->frames[1];
+	struct avd_qfw_kunit_mbox mb = {};
+	struct avd_qfw *q = avd->qfw;
+	u32 busy, codec, status;
+
+	variant.error_stops_vp = BIT(AVD_CODEC_HEVC) | BIT(AVD_CODEC_H264);
+	avd->variant = &variant;
+	avd_qfw_kunit_cur_mbox = &mb;
+	kunit_activate_static_stub(test, avd_qfw_pop, avd_qfw_kunit_pop);
+	for (codec = AVD_CODEC_HEVC; codec <= AVD_CODEC_AV1; codec++) {
+		for (status = 2; status <= AVDQ_STATUS_DECODE; status++) {
+			bool over = status == AVDQ_STATUS_DECODE &&
+				    variant.error_stops_vp & BIT(codec);
+
+			/* Also clears what the frame before left behind. */
+			avd_qfw_prepare_boot(avd);
+			q->stop = true;
+			f->state = AVD_FRAME_SUBMITTED;
+			f->cmd[0] = codec;
+			f->tag = 0x21;
+			writel(AVDQ_STATE_COMPLETE, avd_qfw_desc(q, 1) + D_STATE);
+			writel(status, avd_qfw_desc(q, 1) + D_STATUS);
+			writel(f->tag, avd_qfw_desc(q, 1) + D_CTAG);
+			writel(1, q->sram + AVDQ_STOP_STOPPED);
+			writel(0x6, q->sram + AVDQ_STOP_BUSY);
+			mb.words[0] = AVDQ_NOTIFY | f->tag;
+			mb.read = 0;
+			mb.count = 1;
+			avd_qfw_irq(avd);
+			KUNIT_EXPECT_TRUE(test, avd_qfw_stop(avd, &busy));
+			KUNIT_EXPECT_EQ(test, busy, over ? 0x4U : 0x6U);
+		}
+	}
+	avd_qfw_kunit_cur_mbox = NULL;
+}
+
 static void avd_qfw_kunit_stream_error_latches_and_bounds(struct kunit *test)
 {
 	static const struct avd_coded_fmt_ops fmt_ops = {};
@@ -1101,6 +1149,7 @@ static void avd_qfw_kunit_probe_sram_offset_overflow(struct kunit *test)
 static struct kunit_case avd_qfw_kunit_cases[] = {
 	KUNIT_CASE(avd_qfw_kunit_fatal_irq_stops_completions),
 	KUNIT_CASE(avd_qfw_kunit_stop),
+	KUNIT_CASE(avd_qfw_kunit_failed_vp_at_rest),
 	KUNIT_CASE(avd_qfw_kunit_stream_error_latches_and_bounds),
 	KUNIT_CASE(avd_qfw_kunit_probe_sram_offset_overflow),
 	{}
