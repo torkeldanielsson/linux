@@ -137,9 +137,9 @@ Rate control
   GOP size of 1 have no B-frames.
 - "Prioritize Speed Over Quality" is a control of this driver
   (``V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED`` in ``ave.h``), and it is off by
-  default. It is for HEVC above 1280x720 with the firmware of macOS 26. With the
-  firmware of macOS 13.5 a stream does not start while it is on. In all other
-  cases it does nothing.
+  default. It keeps the encoder at its full clock while the stream runs, which
+  otherwise only happens under heavy load. With the firmware of macOS 26 it also
+  selects a faster mode for HEVC above 1280x720.
 
 Sleep and errors
 ----------------

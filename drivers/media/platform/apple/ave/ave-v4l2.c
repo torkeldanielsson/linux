@@ -672,7 +672,7 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 		ctx->hevc_profile_auto = false;
 		break;
 	case V4L2_CID_APPLE_AVE_PRIORITIZE_SPEED:
-		ctx->prioritize_speed = ctrl->val;
+		WRITE_ONCE(ctx->prioritize_speed, ctrl->val);
 		break;
 	case V4L2_CID_MPEG_VIDEO_HEADER_MODE:
 	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
@@ -935,7 +935,8 @@ static bool ave_perf_busy_valid(struct ave_dev *ave)
 
 /*
  * Request the performance floor for AVE_PERF_WINDOW_MS when load or backlog
- * warrants it; autosuspend drops the vote once load subsides.
+ * warrants it, or when the client puts speed first; autosuspend drops the vote
+ * once load subsides.
  * Caller holds hw_lock.
  */
 void ave_perf_frame(struct ave_ctx *ctx, unsigned int passes)
@@ -943,6 +944,7 @@ void ave_perf_frame(struct ave_ctx *ctx, unsigned int passes)
 	struct ave_dev *ave = ctx->ave;
 	u32 pixels = ctx->src_fmt.width * ctx->src_fmt.height * passes;
 	u64 now_ns, busy_ns;
+	bool high;
 	int ret;
 
 	lockdep_assert_held(&ave->hw_lock);
@@ -950,9 +952,10 @@ void ave_perf_frame(struct ave_ctx *ctx, unsigned int passes)
 		return;
 	now_ns = ktime_get_ns();
 	busy_ns = ave_usage_busy_ns_at(&ave->usage, now_ns);
-	if (!ave_perf_rate_high(&ave->perf_rate, now_ns, busy_ns,
-				ave_perf_busy_valid(ave), pixels,
-				v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx)))
+	high = ave_perf_rate_high(&ave->perf_rate, now_ns, busy_ns,
+				  ave_perf_busy_valid(ave), pixels,
+				  v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx));
+	if (!high && !READ_ONCE(ctx->prioritize_speed))
 		return;
 	ret = pm_runtime_resume_and_get(ave->perf_dev);
 	if (ret) {

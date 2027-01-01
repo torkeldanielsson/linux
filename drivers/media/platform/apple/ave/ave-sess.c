@@ -348,9 +348,8 @@ static int ave_sess_params(struct ave_ctx *ctx, struct ave_params *p)
 	 * 720p on the 9003 layout only; H.264 does not get faster from it (on
 	 * macOS either).
 	 */
-	if (ctx->ave->layout->kind == AVE_LAYOUT_6070 && ctx->prioritize_speed)
-		return -EOPNOTSUPP;
 	p->speed = ctx->prioritize_speed && p->codec == AVE_CODEC_HEVC &&
+		   ctx->ave->layout->kind != AVE_LAYOUT_6070 &&
 		   !ctx->ave->layout->counted &&
 		   p->width * p->height > 1280 * 720;
 	p->gop = ctx->gop_size ?: 120;
@@ -2592,6 +2591,39 @@ static void ave_sess_level_and_fps_guard_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, ave_sess_params(ctx, &out), -EINVAL);
 }
 
+static void ave_sess_speed_6070_test(struct kunit *test)
+{
+	struct ave_dev *ave = kunit_kzalloc(test, sizeof(*ave), GFP_KERNEL);
+	struct ave_ctx *ctx = kunit_kzalloc(test, sizeof(*ctx), GFP_KERNEL);
+	struct ave_variant *variant = kunit_kzalloc(test, sizeof(*variant), GFP_KERNEL);
+	struct ave_params off = {}, on = {};
+
+	KUNIT_ASSERT_NOT_NULL(test, ave);
+	KUNIT_ASSERT_NOT_NULL(test, ctx);
+	KUNIT_ASSERT_NOT_NULL(test, variant);
+
+	ave->layout = &ave_layout_6070_11_1;
+	ave->variant = variant;
+	ctx->ave = ave;
+	ctx->src_fmt.width = 1920;
+	ctx->src_fmt.height = 1080;
+	ctx->src_fmt.pixelformat = V4L2_PIX_FMT_NV12;
+	ctx->dst_fmt.pixelformat = V4L2_PIX_FMT_HEVC;
+	ctx->timeperframe = (struct v4l2_fract){ .numerator = 1, .denominator = 30 };
+	ctx->bitrate_mode = V4L2_MPEG_VIDEO_BITRATE_MODE_CQ;
+
+	KUNIT_ASSERT_EQ(test, ave_sess_params(ctx, &off), 0);
+	ctx->prioritize_speed = true;
+	KUNIT_ASSERT_EQ(test, ave_sess_params(ctx, &on), 0);
+	KUNIT_EXPECT_FALSE(test, on.speed);
+	KUNIT_EXPECT_EQ(test, memcmp(&off, &on, sizeof(off)), 0);
+
+	ave->layout = &ave_layout_9003_78_0;
+	memset(&on, 0, sizeof(on));
+	KUNIT_ASSERT_EQ(test, ave_sess_params(ctx, &on), 0);
+	KUNIT_EXPECT_TRUE(test, on.speed);
+}
+
 static void ave_sess_reply_done_fifo_cap_test(struct kunit *test)
 {
 	struct device *dev;
@@ -2933,6 +2965,7 @@ static struct kunit_case ave_sess_kunit_cases[] = {
 	KUNIT_CASE(ave_sess_6070_param_sets_test),
 	KUNIT_CASE(ave_sess_mctf_borrow_rollback_test),
 	KUNIT_CASE(ave_sess_level_and_fps_guard_test),
+	KUNIT_CASE(ave_sess_speed_6070_test),
 	KUNIT_CASE(ave_sess_reply_done_fifo_cap_test),
 	KUNIT_CASE(ave_sess_find_params_test),
 	KUNIT_CASE(ave_sess_cbr_rate_drop_test),
